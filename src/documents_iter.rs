@@ -71,16 +71,11 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> DocumentIter<'a, T, Doc
                 }
 
                 Symbol::RuleTail | Symbol::DocTail => {
-                    // End of rule or document, pop from stack
-                    if let Some(return_key) = stack.pop() {
-                        // Return to position after RuleRef
-                        key = grammar.symbols[return_key]
-                            .next
-                            .expect("RuleRef should have next");
-                    } else {
-                        // Stack empty, reached end
-                        return None;
-                    }
+                    // End of rule or document, pop from stack (or finish if empty)
+                    let return_key = stack.pop()?;
+                    key = grammar.symbols[return_key]
+                        .next
+                        .expect("RuleRef should have next");
                 }
 
                 Symbol::RuleHead { .. } | Symbol::DocHead { .. } => {

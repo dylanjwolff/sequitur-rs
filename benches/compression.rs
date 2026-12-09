@@ -47,7 +47,7 @@ fn generate_low_repetition(size: usize) -> String {
 /// Generate long runs of identical characters (RLE best case)
 fn generate_long_runs(size: usize) -> Vec<u8> {
     let mut result = Vec::with_capacity(size);
-    let chars = [b'a', b'b', b'c', b'd'];
+    let chars = *b"abcd";
     let mut i = 0;
     let run_length = 100; // Each character repeats 100 times
 
