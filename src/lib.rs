@@ -70,7 +70,7 @@
 //! ## Performance
 //!
 //! - **Sequitur**: O(1) amortized time per symbol added (incremental)
-//! - **RePair**: O(n²) worst case (batch, but often better compression)
+//! - **RePair**: O(n) expected time and O(n) space (batch, Larsson & Moffat algorithm)
 //! - Grammar size grows sub-linearly with input size for repetitive data
 //! - Memory-efficient using generational indices (SlotMap)
 

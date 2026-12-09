@@ -73,11 +73,11 @@ fn generate_ab_pattern(k: usize) -> Vec<u8> {
 
 /// Generate difference-encoded sequence (0, 1, 1, 1, ...) - RLE best case
 fn generate_difference_sequence(size: usize) -> Vec<u8> {
-    let mut result = Vec::with_capacity(size);
-    result.push(0);
-    for _ in 1..size {
-        result.push(1);
+    if size == 0 {
+        return Vec::new();
     }
+    let mut result = vec![1; size];
+    result[0] = 0;
     result
 }
 
