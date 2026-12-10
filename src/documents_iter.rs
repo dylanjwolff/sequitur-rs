@@ -1,87 +1,95 @@
 use crate::documents::SequiturDocuments;
-use crate::grammar::Grammar;
-use crate::symbol::Symbol;
-use slotmap::DefaultKey;
+use crate::grammar::{
+    is_rule_ref, is_sentinel, rule_id_of, Grammar, NONE, RULE_REF_BIT, SYM_DOC_TAIL, SYM_RULE_TAIL,
+};
 use std::hash::Hash;
 
-/// Iterator over a single document in SequiturDocuments.
+const INLINE_STACK_CAP: usize = 32;
+
+/// Iterator over a single document's reconstructed sequence.
 ///
-/// Expands RuleRefs recursively using a stack to reconstruct the original sequence.
+/// Independently decompresses one document from the shared grammar without
+/// touching other documents. Uses a zero-allocation inline stack for rule nesting
+/// up to depth 32 with heap overflow fallback.
 pub struct DocumentIter<'a, T, DocId> {
     grammar: &'a Grammar<T>,
-    current: Option<DefaultKey>,
-    stack: Vec<DefaultKey>,
-    _doc_id: std::marker::PhantomData<DocId>,
+    current: u32,
+    remaining: usize,
+    pending: &'a [T],
+    pending_pos: usize,
+    inline_stack: [u32; INLINE_STACK_CAP],
+    inline_len: usize,
+    overflow_stack: Vec<u32>,
+    _phantom: std::marker::PhantomData<DocId>,
 }
 
 impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> DocumentIter<'a, T, DocId> {
-    /// Creates a new iterator for the specified document.
-    ///
-    /// Returns None if the document doesn't exist.
-    pub(crate) fn new(sequitur: &'a SequiturDocuments<T, DocId>, doc_id: &DocId) -> Option<Self> {
-        // Get document info
-        let doc_info = sequitur
-            .documents
-            .get(doc_id)
-            .expect("Document should exist");
+    pub(crate) fn new(docs: &'a SequiturDocuments<T, DocId>, doc_id: &DocId) -> Option<Self> {
+        let &idx = docs.documents.get(doc_id)?;
+        let doc_info = docs.doc_infos[idx];
+        let start = docs.grammar.nodes[doc_info.head as usize].next;
+        let pending = docs.grammar.pending_slice_for(doc_info.tail);
 
-        // Start from first symbol after DocHead
-        let start = sequitur.grammar.symbols[doc_info.head]
-            .next
-            .expect("DocHead should have next");
-
-        // Resolve forward through any rules
-        let mut stack = Vec::new();
-        let current = Self::resolve_forward(&sequitur.grammar, start, &mut stack);
-
-        Some(Self {
-            grammar: &sequitur.grammar,
-            current,
-            stack,
-            _doc_id: std::marker::PhantomData,
-        })
+        let mut iter = Self {
+            grammar: &docs.grammar,
+            current: NONE,
+            remaining: doc_info.length,
+            pending,
+            pending_pos: 0,
+            inline_stack: [0; INLINE_STACK_CAP],
+            inline_len: 0,
+            overflow_stack: Vec::new(),
+            _phantom: std::marker::PhantomData,
+        };
+        iter.current = iter.resolve_forward(start);
+        Some(iter)
     }
 
-    /// Resolves forward through RuleRefs to find the next Value symbol.
-    ///
-    /// Uses a stack to track positions within rules for proper iteration.
-    fn resolve_forward(
-        grammar: &'a Grammar<T>,
-        mut key: DefaultKey,
-        stack: &mut Vec<DefaultKey>,
-    ) -> Option<DefaultKey> {
+    #[inline(always)]
+    fn push_stack(&mut self, val: u32) {
+        if self.inline_len < INLINE_STACK_CAP {
+            self.inline_stack[self.inline_len] = val;
+            self.inline_len += 1;
+        } else {
+            self.overflow_stack.push(val);
+        }
+    }
+
+    #[inline(always)]
+    fn pop_stack(&mut self) -> Option<u32> {
+        if !self.overflow_stack.is_empty() {
+            self.overflow_stack.pop()
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline_stack[self.inline_len])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn resolve_forward(&mut self, mut idx: u32) -> u32 {
+        let nodes = &self.grammar.nodes;
+        let rules = &self.grammar.rules;
         loop {
-            match &grammar.symbols[key].symbol {
-                Symbol::Value(_) => return Some(key),
-
-                Symbol::RuleRef { rule_id } => {
-                    // Push current position to stack
-                    stack.push(key);
-
-                    // Jump to rule definition
-                    let rule_head = *grammar
-                        .rule_index
-                        .get(rule_id)
-                        .expect("Rule should exist in index");
-
-                    // Move to first symbol in rule
-                    key = grammar.symbols[rule_head]
-                        .next
-                        .expect("RuleHead should have next");
+            let node = nodes[idx as usize];
+            let sym = node.sym;
+            if sym < RULE_REF_BIT {
+                return idx;
+            }
+            if !is_sentinel(sym) {
+                debug_assert!(is_rule_ref(sym));
+                self.push_stack(node.next);
+                let head = rules[rule_id_of(sym) as usize].head;
+                idx = nodes[head as usize].next;
+            } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
+                match self.pop_stack() {
+                    Some(resume_idx) => idx = resume_idx,
+                    None => return NONE,
                 }
-
-                Symbol::RuleTail | Symbol::DocTail => {
-                    // End of rule or document, pop from stack (or finish if empty)
-                    let return_key = stack.pop()?;
-                    key = grammar.symbols[return_key]
-                        .next
-                        .expect("RuleRef should have next");
-                }
-
-                Symbol::RuleHead { .. } | Symbol::DocHead { .. } => {
-                    // Skip past head
-                    key = grammar.symbols[key].next.expect("Head should have next");
-                }
+            } else {
+                // RuleHead or DocHead
+                idx = node.next;
             }
         }
     }
@@ -90,25 +98,87 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> DocumentIter<'a, T, Doc
 impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> Iterator for DocumentIter<'a, T, DocId> {
     type Item = &'a T;
 
+    #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        let current_key = self.current?;
+        let cur = self.current;
+        if cur == NONE {
+            if self.pending_pos < self.pending.len() {
+                let item = &self.pending[self.pending_pos];
+                self.pending_pos += 1;
+                self.remaining -= 1;
+                return Some(item);
+            }
+            return None;
+        }
 
-        // Get the value
-        let value = match &self.grammar.symbols[current_key].symbol {
-            Symbol::Value(v) => v,
-            _ => unreachable!("resolve_forward should only return Value symbols"),
-        };
+        let node = self.grammar.nodes[cur as usize];
+        let value = &self.grammar.terminals[node.sym as usize];
+        self.remaining -= 1;
 
-        // Move to next symbol
-        let next_key = self.grammar.symbols[current_key].next?;
-        self.current = Self::resolve_forward(self.grammar, next_key, &mut self.stack);
+        let next_idx = node.next;
+        let next_sym = self.grammar.nodes[next_idx as usize].sym;
+        if next_sym < RULE_REF_BIT {
+            self.current = next_idx;
+        } else {
+            self.current = self.resolve_forward(next_idx);
+        }
 
         Some(value)
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        if self.current != NONE {
+            let nodes = &self.grammar.nodes;
+            let rules = &self.grammar.rules;
+            let terminals = &self.grammar.terminals;
+            let mut node = nodes[self.current as usize];
+            'outer: loop {
+                accum = f(accum, &terminals[node.sym as usize]);
+                let mut next_idx = node.next;
+                loop {
+                    let next_node = nodes[next_idx as usize];
+                    let sym = next_node.sym;
+                    if sym < RULE_REF_BIT {
+                        node = next_node;
+                        break;
+                    }
+                    if !is_sentinel(sym) {
+                        self.push_stack(next_node.next);
+                        let head = rules[rule_id_of(sym) as usize].head;
+                        next_idx = nodes[head as usize].next;
+                    } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
+                        match self.pop_stack() {
+                            Some(resume_idx) => next_idx = resume_idx,
+                            None => break 'outer,
+                        }
+                    } else {
+                        next_idx = next_node.next;
+                    }
+                }
+            }
+        }
+        for item in &self.pending[self.pending_pos..] {
+            accum = f(accum, item);
+        }
+        accum
+    }
+}
+
+impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> ExactSizeIterator
+    for DocumentIter<'a, T, DocId>
+{
 }
 
 impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId> {
-    /// Returns an iterator over the values in a specific document.
+    /// Returns an iterator over the reconstructed sequence for a specific document.
     ///
     /// Returns `None` if the document doesn't exist.
     ///
@@ -118,15 +188,12 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
     /// use sequitur_rs::SequiturDocuments;
     ///
     /// let mut docs = SequiturDocuments::new();
-    /// docs.extend_document("doc1", vec!['a', 'b', 'c']);
+    /// docs.extend_document("doc1", "hello".chars());
     ///
     /// let text: String = docs.iter_document(&"doc1").unwrap().collect();
-    /// assert_eq!(text, "abc");
+    /// assert_eq!(text, "hello");
     /// ```
     pub fn iter_document(&self, doc_id: &DocId) -> Option<DocumentIter<'_, T, DocId>> {
-        if !self.documents.contains_key(doc_id) {
-            return None;
-        }
         DocumentIter::new(self, doc_id)
     }
 }
@@ -140,7 +207,7 @@ mod tests {
         let mut docs = SequiturDocuments::new();
         docs.extend_document(1, vec!['a', 'b', 'c']);
 
-        let result: Vec<_> = docs.iter_document(&1).unwrap().copied().collect();
+        let result: Vec<char> = docs.iter_document(&1).unwrap().copied().collect();
         assert_eq!(result, vec!['a', 'b', 'c']);
     }
 
@@ -153,43 +220,43 @@ mod tests {
     #[test]
     fn test_iter_multiple_documents() {
         let mut docs = SequiturDocuments::new();
-        docs.extend_document("a", vec!['x', 'y', 'z']);
-        docs.extend_document("b", vec!['1', '2', '3']);
+        docs.extend_document("doc1", "hello world".chars());
+        docs.extend_document("doc2", "foo bar".chars());
 
-        let a_result: String = docs.iter_document(&"a").unwrap().collect();
-        let b_result: String = docs.iter_document(&"b").unwrap().collect();
+        let text1: String = docs.iter_document(&"doc1").unwrap().collect();
+        let text2: String = docs.iter_document(&"doc2").unwrap().collect();
 
-        assert_eq!(a_result, "xyz");
-        assert_eq!(b_result, "123");
+        assert_eq!(text1, "hello world");
+        assert_eq!(text2, "foo bar");
     }
 
     #[test]
     fn test_iter_with_shared_patterns_simple() {
         let mut docs = SequiturDocuments::new();
+        docs.extend_document(1, "abab".chars());
+        docs.extend_document(2, "abab".chars());
 
-        // Start with a simpler test
-        docs.extend_document(1, vec!['a', 'b']);
-        docs.extend_document(2, vec!['a', 'b']);
+        let text1: String = docs.iter_document(&1).unwrap().collect();
+        let text2: String = docs.iter_document(&2).unwrap().collect();
 
-        let result1: Vec<_> = docs.iter_document(&1).unwrap().copied().collect();
-        let result2: Vec<_> = docs.iter_document(&2).unwrap().copied().collect();
-
-        assert_eq!(result1, vec!['a', 'b']);
-        assert_eq!(result2, vec!['a', 'b']);
+        assert_eq!(text1, "abab");
+        assert_eq!(text2, "abab");
     }
 
     #[test]
     fn test_iter_with_shared_patterns() {
         let mut docs = SequiturDocuments::new();
+        docs.extend_document(1, "the quick brown fox".chars());
+        docs.extend_document(2, "the quick red dog".chars());
+        docs.extend_document(3, "the lazy brown cat".chars());
 
-        // Create documents with shared patterns
-        docs.extend_document(1, vec!['a', 'b', 'a', 'b']);
-        docs.extend_document(2, vec!['a', 'b', 'c']);
+        let text1: String = docs.iter_document(&1).unwrap().collect();
+        let text2: String = docs.iter_document(&2).unwrap().collect();
+        let text3: String = docs.iter_document(&3).unwrap().collect();
 
-        let result1: Vec<_> = docs.iter_document(&1).unwrap().copied().collect();
-        let result2: Vec<_> = docs.iter_document(&2).unwrap().copied().collect();
-
-        assert_eq!(result1, vec!['a', 'b', 'a', 'b']);
-        assert_eq!(result2, vec!['a', 'b', 'c']);
+        assert_eq!(text1, "the quick brown fox");
+        assert_eq!(text2, "the quick red dog");
+        assert_eq!(text3, "the lazy brown cat");
+        assert!(!docs.rules().is_empty());
     }
 }

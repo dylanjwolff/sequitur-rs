@@ -1,7 +1,4 @@
-use crate::grammar::Grammar;
-use crate::symbol::{Symbol, SymbolNode};
-use ahash::AHashMap as HashMap;
-use slotmap::DefaultKey;
+use crate::grammar::{Grammar, RulesView};
 use std::hash::Hash;
 
 /// Main Sequitur data structure.
@@ -11,11 +8,11 @@ use std::hash::Hash;
 /// 1. Digram Uniqueness: No digram appears more than once
 /// 2. Rule Utility: Every rule is used at least twice
 pub struct Sequitur<T> {
-    /// Core grammar storage (shared implementation with SequiturDocuments)
+    /// Core grammar storage (shared implementation with `SequiturDocuments`)
     pub(crate) grammar: Grammar<T>,
 
-    /// Key to the RuleTail of Rule 0 (main sequence)
-    pub(crate) sequence_end: DefaultKey,
+    /// Node index of the `SYM_RULE_TAIL` sentinel of Rule 0 (main sequence)
+    pub(crate) sequence_end: u32,
 
     /// Number of values added
     length: usize,
@@ -27,30 +24,12 @@ impl<T: Hash + Eq + Clone> Sequitur<T> {
     /// Initializes with Rule 0 (the main sequence).
     pub fn new() -> Self {
         let mut grammar = Grammar::new();
-
-        // Create Rule 0 (main sequence)
-        let rule_id = grammar.id_gen.get();
-        assert_eq!(rule_id, 0, "First rule should have ID 0");
-
-        // Create RuleTail first (will be updated with RuleHead reference)
-        let tail_key = grammar.symbols.insert(SymbolNode::new(Symbol::RuleTail));
-
-        // Create RuleHead with reference to tail
-        let head_key = grammar.symbols.insert(SymbolNode::new(Symbol::RuleHead {
-            rule_id,
-            count: 0,
-            tail: tail_key,
-        }));
-
-        // Link them together
-        grammar.symbols[head_key].next = Some(tail_key);
-        grammar.symbols[tail_key].prev = Some(head_key);
-
-        grammar.rule_index.insert(rule_id, head_key);
+        let (rule_id, _head, tail) = grammar.create_empty_rule();
+        debug_assert_eq!(rule_id, 0, "First rule should have ID 0");
 
         Self {
             grammar,
-            sequence_end: tail_key,
+            sequence_end: tail,
             length: 0,
         }
     }
@@ -58,82 +37,72 @@ impl<T: Hash + Eq + Clone> Sequitur<T> {
     /// Adds a value to the sequence.
     ///
     /// This triggers the Sequitur algorithm to maintain the grammar constraints.
+    /// Repeated rule expansions are matched via speculative rule-replay; call
+    /// [`flush`](Self::flush) if you need all in-flight speculative matches committed
+    /// into the grammar immediately (`extend` flushes automatically).
+    #[inline]
     pub fn push(&mut self, value: T) {
-        // Create new Value symbol
-        let new_key = self
-            .grammar
-            .symbols
-            .insert(SymbolNode::new(Symbol::Value(value)));
-
-        // Insert before sequence_end (RuleTail of Rule 0)
-        let tail_key = self.sequence_end;
-        let prev_key = self.grammar.symbols[tail_key].prev;
-
-        // Link new symbol into the list
-        self.grammar.symbols[new_key].next = Some(tail_key);
-        self.grammar.symbols[new_key].prev = prev_key;
-        self.grammar.symbols[tail_key].prev = Some(new_key);
-
-        if let Some(prev) = prev_key {
-            self.grammar.symbols[prev].next = Some(new_key);
-        }
-
+        self.grammar.push_value(self.sequence_end, value);
         self.length += 1;
-
-        // If not the first symbol, check for digram
-        if self.length > 1 {
-            if let Some(prev) = prev_key {
-                // Skip if prev is RuleHead (digrams don't start with RuleHead)
-                if !matches!(self.grammar.symbols[prev].symbol, Symbol::RuleHead { .. }) {
-                    self.grammar.link_made(prev);
-                }
-            }
-        }
     }
 
     /// Extends the sequence with multiple values.
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        for value in iter {
-            self.push(value);
-        }
+        let added = self.grammar.extend_values(self.sequence_end, iter);
+        self.length += added;
     }
 
+    /// Extends the sequence from a contiguous slice using vectorized full-rule matching.
+    pub fn extend_from_slice(&mut self, slice: &[T]) {
+        self.grammar.extend_slice(self.sequence_end, slice);
+        self.length += slice.len();
+    }
+
+    /// Commits any in-flight speculative rule-replay match into the grammar.
+    #[inline]
+    pub fn flush(&mut self) {
+        self.grammar.flush_replay();
+    }
+}
+
+impl<T> Sequitur<T> {
     /// Returns the number of values added to the sequence.
+    #[inline]
     pub fn len(&self) -> usize {
         self.length
     }
 
     /// Returns true if no values have been added.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
 
-    /// Returns a reference to the rule index.
-    pub fn rules(&self) -> &HashMap<u32, DefaultKey> {
-        &self.grammar.rule_index
+    /// Returns a lightweight view of the active rules in the grammar.
+    #[inline]
+    pub fn rules(&self) -> RulesView<'_> {
+        self.grammar.rules_view()
     }
 
     /// Returns compression statistics.
     pub fn stats(&self) -> CompressionStats {
-        let mut total_symbols = 0;
+        let mut total_symbols = self.grammar.pending_symbol_count_for(self.sequence_end);
 
-        for &head_key in self.grammar.rule_index.values() {
-            // Count symbols between RuleHead and RuleTail
-            let mut current = self.grammar.symbols[head_key].next;
-            while let Some(key) = current {
-                if let Some(next) = self.grammar.symbols[key].next {
-                    total_symbols += 1;
-                    current = Some(next);
-                } else {
-                    break;
-                }
+        for meta in &self.grammar.rules {
+            if !meta.is_active() {
+                continue;
+            }
+            let mut cur = self.grammar.nodes[meta.head as usize].next;
+            while cur != meta.tail {
+                total_symbols += 1;
+                cur = self.grammar.nodes[cur as usize].next;
             }
         }
 
         CompressionStats {
             input_length: self.length,
             grammar_symbols: total_symbols,
-            num_rules: self.grammar.rule_index.len(),
+            num_rules: self.grammar.active_rules,
         }
     }
 }
@@ -169,6 +138,7 @@ impl<T: Hash + Eq + Clone> Default for Sequitur<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grammar::{SYM_RULE_HEAD, SYM_RULE_TAIL};
 
     #[test]
     fn test_new() {
@@ -213,18 +183,16 @@ mod tests {
     #[test]
     fn test_rule_0_structure() {
         let seq = Sequitur::<u8>::new();
-        let rule_0_head = *seq.rules().get(&0).expect("Rule 0 should exist");
+        let meta = seq.grammar.rules[0];
+        assert!(meta.is_active());
 
         // Verify structure: RuleHead -> RuleTail
-        let head_node = &seq.grammar.symbols[rule_0_head];
-        assert!(matches!(
-            head_node.symbol,
-            Symbol::RuleHead { rule_id: 0, .. }
-        ));
+        let head_node = seq.grammar.nodes[meta.head as usize];
+        assert_eq!(head_node.sym, SYM_RULE_HEAD);
+        assert_eq!(head_node.prev, 0);
 
-        let tail_key = head_node.next.expect("Head should have next");
-        let tail_node = &seq.grammar.symbols[tail_key];
-        assert!(matches!(tail_node.symbol, Symbol::RuleTail));
-        assert_eq!(tail_key, seq.sequence_end);
+        let tail_idx = head_node.next;
+        assert_eq!(seq.grammar.nodes[tail_idx as usize].sym, SYM_RULE_TAIL);
+        assert_eq!(tail_idx, seq.sequence_end);
     }
 }

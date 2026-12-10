@@ -30,26 +30,6 @@ pub(crate) enum Symbol<T> {
     DocTail,
 }
 
-/// A node in the doubly-linked list of symbols.
-///
-/// Replaces C++'s intrusive linked list with safe SlotMap-based indices.
-#[derive(Debug)]
-pub(crate) struct SymbolNode<T> {
-    pub symbol: Symbol<T>,
-    pub prev: Option<DefaultKey>,
-    pub next: Option<DefaultKey>,
-}
-
-impl<T> SymbolNode<T> {
-    pub(crate) fn new(symbol: Symbol<T>) -> Self {
-        Self {
-            symbol,
-            prev: None,
-            next: None,
-        }
-    }
-}
-
 /// A compact hash representation of a symbol for use in digram index keys.
 ///
 /// Stores a 64-bit hash instead of the full symbol to allow Copy and efficient HashMap usage.
@@ -168,13 +148,5 @@ mod tests {
 
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, hash3);
-    }
-
-    #[test]
-    fn test_symbol_node_creation() {
-        let node = SymbolNode::new(Symbol::Value('x'));
-        assert!(matches!(node.symbol, Symbol::Value('x')));
-        assert_eq!(node.prev, None);
-        assert_eq!(node.next, None);
     }
 }

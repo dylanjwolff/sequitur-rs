@@ -99,6 +99,7 @@ mod tests;
 
 pub use documents::{DocumentStats, OverallStats, SequiturDocuments};
 pub use documents_iter::DocumentIter;
+pub use grammar::RulesView;
 pub use iter::SequiturIter;
 pub use sequitur::{CompressionStats, Sequitur};
 

@@ -1,16 +1,14 @@
-use crate::grammar::Grammar;
-use crate::symbol::{Symbol, SymbolNode};
+use crate::grammar::{Grammar, RulesView};
 use ahash::AHashMap as HashMap;
-use slotmap::DefaultKey;
 use std::hash::Hash;
 
 /// Per-document metadata tracking the document's symbol sequence.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct DocumentInfo {
-    /// Key to the DocHead for this document
-    pub(crate) head: DefaultKey,
-    /// Key to the DocTail for this document
-    pub(crate) tail: DefaultKey,
+    /// Node index of the `SYM_DOC_HEAD` sentinel for this document
+    pub(crate) head: u32,
+    /// Node index of the `SYM_DOC_TAIL` sentinel for this document
+    pub(crate) tail: u32,
     /// Number of values in this document
     pub(crate) length: usize,
 }
@@ -47,23 +45,48 @@ pub(crate) struct DocumentInfo {
 /// let text2: String = docs.iter_document(&"article2".to_string()).unwrap().collect();
 /// ```
 pub struct SequiturDocuments<T, DocId> {
-    /// Core grammar storage (shared implementation with Sequitur)
+    /// Core grammar storage (shared implementation with `Sequitur`)
     pub(crate) grammar: Grammar<T>,
 
-    /// Per-document sequences
-    pub(crate) documents: HashMap<DocId, DocumentInfo>,
+    /// Dense per-document metadata storage indexed by dense doc index.
+    pub(crate) doc_infos: Vec<DocumentInfo>,
+
+    /// Map from `DocId` to index into `doc_infos`.
+    pub(crate) documents: HashMap<DocId, usize>,
+
+    /// Single-entry MRU cache `(doc_id, doc_idx)` avoiding a hash lookup on
+    /// repeated `push_to_document` calls to the same document.
+    last_doc: Option<(DocId, usize)>,
 }
 
 impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId> {
-    /// Creates a new empty SequiturDocuments instance.
+    /// Creates a new empty `SequiturDocuments` instance.
     ///
     /// No documents or rules exist initially. The grammar is built incrementally
     /// as documents are added.
     pub fn new() -> Self {
         Self {
             grammar: Grammar::new(),
+            doc_infos: Vec::new(),
             documents: HashMap::default(),
+            last_doc: None,
         }
+    }
+
+    /// Resolves `doc_id` to its dense index in `doc_infos`, creating the document if absent.
+    #[inline]
+    fn resolve_or_create_doc(&mut self, doc_id: DocId) -> usize {
+        if let Some((ref last_id, idx)) = self.last_doc {
+            if *last_id == doc_id {
+                return idx;
+            }
+        }
+        let idx = match self.documents.get(&doc_id) {
+            Some(&idx) => idx,
+            None => self.create_document(doc_id.clone()),
+        };
+        self.last_doc = Some((doc_id, idx));
+        idx
     }
 
     /// Adds a value to the specified document.
@@ -87,43 +110,14 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
     /// docs.push_to_document(1, 'b');
     /// docs.push_to_document(2, 'a');  // Creates new document
     /// ```
+    #[inline]
     pub fn push_to_document(&mut self, doc_id: DocId, value: T) {
-        // Ensure document exists
-        if !self.documents.contains_key(&doc_id) {
-            self.create_document(doc_id.clone());
-        }
-
-        // Create new Value symbol
-        let new_key = self
-            .grammar
-            .symbols
-            .insert(SymbolNode::new(Symbol::Value(value)));
-
-        // Get document info
-        let doc_info = self.documents.get_mut(&doc_id).unwrap();
-        let tail_key = doc_info.tail;
-        let prev_key = self.grammar.symbols[tail_key].prev;
-
-        // Link new symbol into the list before DocTail
-        self.grammar.symbols[new_key].next = Some(tail_key);
-        self.grammar.symbols[new_key].prev = prev_key;
-        self.grammar.symbols[tail_key].prev = Some(new_key);
-
-        if let Some(prev) = prev_key {
-            self.grammar.symbols[prev].next = Some(new_key);
-        }
-
+        let idx = self.resolve_or_create_doc(doc_id);
+        let doc_info = &mut self.doc_infos[idx];
         doc_info.length += 1;
+        let tail = doc_info.tail;
 
-        // If not the first symbol, check for digram
-        if doc_info.length > 1 {
-            if let Some(prev) = prev_key {
-                // Skip if prev is DocHead (digrams don't start with DocHead)
-                if !matches!(self.grammar.symbols[prev].symbol, Symbol::DocHead { .. }) {
-                    self.grammar.link_made(prev);
-                }
-            }
-        }
+        self.grammar.push_value(tail, value);
     }
 
     /// Extends the document with multiple values.
@@ -133,23 +127,42 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
     /// * `doc_id` - Identifier for the document
     /// * `iter` - Iterator of values to append
     pub fn extend_document<I: IntoIterator<Item = T>>(&mut self, doc_id: DocId, iter: I) {
-        for value in iter {
-            self.push_to_document(doc_id.clone(), value);
-        }
+        let idx = self.resolve_or_create_doc(doc_id);
+        let tail = self.doc_infos[idx].tail;
+        let added = self.grammar.extend_values(tail, iter);
+        self.doc_infos[idx].length += added;
+    }
+
+    /// Extends the document from a contiguous slice using vectorized full-rule matching.
+    pub fn extend_document_from_slice(&mut self, doc_id: DocId, slice: &[T]) {
+        let idx = self.resolve_or_create_doc(doc_id);
+        let tail = self.doc_infos[idx].tail;
+        self.grammar.extend_slice(tail, slice);
+        self.doc_infos[idx].length += slice.len();
+    }
+
+    /// Commits any in-flight speculative rule-replay match into the shared grammar.
+    #[inline]
+    pub fn flush(&mut self) {
+        self.grammar.flush_replay();
     }
 
     /// Returns the number of values in a document.
     ///
     /// Returns `None` if the document doesn't exist.
     pub fn document_len(&self, doc_id: &DocId) -> Option<usize> {
-        self.documents.get(doc_id).map(|info| info.length)
+        self.documents
+            .get(doc_id)
+            .map(|&idx| self.doc_infos[idx].length)
     }
 
     /// Returns true if the document exists and is empty.
     ///
     /// Returns `None` if the document doesn't exist.
     pub fn document_is_empty(&self, doc_id: &DocId) -> Option<bool> {
-        self.documents.get(doc_id).map(|info| info.length == 0)
+        self.documents
+            .get(doc_id)
+            .map(|&idx| self.doc_infos[idx].length == 0)
     }
 
     /// Returns an iterator over all document IDs.
@@ -159,31 +172,26 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
 
     /// Returns the number of documents.
     pub fn num_documents(&self) -> usize {
-        self.documents.len()
+        self.doc_infos.len()
     }
 
-    /// Returns a reference to the rule index (shared across all documents).
-    pub fn rules(&self) -> &HashMap<u32, DefaultKey> {
-        &self.grammar.rule_index
+    /// Returns a lightweight view of the shared rule index.
+    pub fn rules(&self) -> RulesView<'_> {
+        self.grammar.rules_view()
     }
 
     /// Returns compression statistics for a specific document.
     ///
     /// Returns `None` if the document doesn't exist.
     pub fn document_stats(&self, doc_id: &DocId) -> Option<DocumentStats> {
-        let doc_info = self.documents.get(doc_id)?;
+        let &idx = self.documents.get(doc_id)?;
+        let doc_info = self.doc_infos[idx];
 
-        // Count symbols in this document's sequence
-        let mut doc_symbols = 0;
-        let mut current = self.grammar.symbols[doc_info.head].next;
-        while let Some(key) = current {
-            match &self.grammar.symbols[key].symbol {
-                Symbol::DocTail => break,
-                _ => {
-                    doc_symbols += 1;
-                    current = self.grammar.symbols[key].next;
-                }
-            }
+        let mut doc_symbols = self.grammar.pending_symbol_count_for(doc_info.tail);
+        let mut cur = self.grammar.nodes[doc_info.head as usize].next;
+        while cur != doc_info.tail {
+            doc_symbols += 1;
+            cur = self.grammar.nodes[cur as usize].next;
         }
 
         Some(DocumentStats {
@@ -197,69 +205,47 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
         let mut total_input_length = 0;
         let mut total_grammar_symbols = 0;
 
-        // Count symbols in all documents
-        for doc_info in self.documents.values() {
+        for doc_info in &self.doc_infos {
             total_input_length += doc_info.length;
+            total_grammar_symbols += self.grammar.pending_symbol_count_for(doc_info.tail);
 
-            let mut current = self.grammar.symbols[doc_info.head].next;
-            while let Some(key) = current {
-                match &self.grammar.symbols[key].symbol {
-                    Symbol::DocTail => break,
-                    _ => {
-                        total_grammar_symbols += 1;
-                        current = self.grammar.symbols[key].next;
-                    }
-                }
+            let mut cur = self.grammar.nodes[doc_info.head as usize].next;
+            while cur != doc_info.tail {
+                total_grammar_symbols += 1;
+                cur = self.grammar.nodes[cur as usize].next;
             }
         }
 
-        // Count symbols in all rules
-        for &head_key in self.grammar.rule_index.values() {
-            let mut current = self.grammar.symbols[head_key].next;
-            while let Some(key) = current {
-                if let Some(next) = self.grammar.symbols[key].next {
-                    total_grammar_symbols += 1;
-                    current = Some(next);
-                } else {
-                    break;
-                }
+        for meta in &self.grammar.rules {
+            if !meta.is_active() {
+                continue;
+            }
+            let mut cur = self.grammar.nodes[meta.head as usize].next;
+            while cur != meta.tail {
+                total_grammar_symbols += 1;
+                cur = self.grammar.nodes[cur as usize].next;
             }
         }
 
         OverallStats {
             total_input_length,
             total_grammar_symbols,
-            num_rules: self.grammar.rule_index.len(),
-            num_documents: self.documents.len(),
+            num_rules: self.grammar.active_rules,
+            num_documents: self.doc_infos.len(),
         }
     }
 
-    /// Creates a new empty document.
-    fn create_document(&mut self, doc_id: DocId) {
-        // Create DocTail first
-        let tail_key = self
-            .grammar
-            .symbols
-            .insert(SymbolNode::new(Symbol::DocTail));
-
-        // Create DocHead with reference to tail
-        let head_key = self
-            .grammar
-            .symbols
-            .insert(SymbolNode::new(Symbol::DocHead { tail: tail_key }));
-
-        // Link them together
-        self.grammar.symbols[head_key].next = Some(tail_key);
-        self.grammar.symbols[tail_key].prev = Some(head_key);
-
-        self.documents.insert(
-            doc_id,
-            DocumentInfo {
-                head: head_key,
-                tail: tail_key,
-                length: 0,
-            },
-        );
+    /// Creates a new empty document and returns its dense index in `doc_infos`.
+    fn create_document(&mut self, doc_id: DocId) -> usize {
+        let (head, tail) = self.grammar.create_empty_document();
+        let idx = self.doc_infos.len();
+        self.doc_infos.push(DocumentInfo {
+            head,
+            tail,
+            length: 0,
+        });
+        self.documents.insert(doc_id, idx);
+        idx
     }
 }
 

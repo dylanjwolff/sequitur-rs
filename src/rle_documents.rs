@@ -67,14 +67,19 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocumentsRle<T, Doc
     /// If the previous symbol in the document is the same value, its run count
     /// is incremented instead of creating a new node.
     pub fn push_to_document(&mut self, doc_id: DocId, value: T) {
-        // Ensure document exists
-        if !self.documents.contains_key(&doc_id) {
-            self.create_document(doc_id.clone());
-        }
+        let tail_key = match self.documents.get_mut(&doc_id) {
+            Some(doc_info) => {
+                doc_info.length += 1;
+                doc_info.tail
+            }
+            None => {
+                self.create_document(doc_id.clone());
+                let doc_info = self.documents.get_mut(&doc_id).unwrap();
+                doc_info.length += 1;
+                doc_info.tail
+            }
+        };
 
-        // Get document info
-        let doc_info = self.documents.get(&doc_id).unwrap();
-        let tail_key = doc_info.tail;
         let prev_key = self.grammar.symbols[tail_key].prev;
 
         // Check if we can extend the previous symbol's run
@@ -83,7 +88,6 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocumentsRle<T, Doc
                 if prev_val == &value {
                     // Same value - just increment the run count
                     self.grammar.symbols[prev].run += 1;
-                    self.documents.get_mut(&doc_id).unwrap().length += 1;
                     return;
                 }
             }
@@ -104,8 +108,6 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocumentsRle<T, Doc
             self.grammar.symbols[prev].next = Some(new_key);
         }
 
-        self.documents.get_mut(&doc_id).unwrap().length += 1;
-
         // If not the first symbol, check for digram
         if let Some(prev) = prev_key {
             if !matches!(self.grammar.symbols[prev].symbol, Symbol::DocHead { .. }) {
@@ -116,9 +118,51 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocumentsRle<T, Doc
 
     /// Extends the document with multiple values.
     pub fn extend_document<I: IntoIterator<Item = T>>(&mut self, doc_id: DocId, iter: I) {
-        for value in iter {
-            self.push_to_document(doc_id.clone(), value);
+        if !self.documents.contains_key(&doc_id) {
+            self.create_document(doc_id.clone());
         }
+
+        let (tail_key, mut length) = {
+            let info = self.documents.get(&doc_id).unwrap();
+            (info.tail, info.length)
+        };
+
+        for value in iter {
+            let prev_key = self.grammar.symbols[tail_key].prev;
+
+            if let Some(prev) = prev_key {
+                if let Symbol::Value(ref prev_val) = self.grammar.symbols[prev].symbol {
+                    if prev_val == &value {
+                        self.grammar.symbols[prev].run += 1;
+                        length += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let new_key = self
+                .grammar
+                .symbols
+                .insert(RleSymbolNode::new(Symbol::Value(value)));
+
+            self.grammar.symbols[new_key].next = Some(tail_key);
+            self.grammar.symbols[new_key].prev = prev_key;
+            self.grammar.symbols[tail_key].prev = Some(new_key);
+
+            if let Some(prev) = prev_key {
+                self.grammar.symbols[prev].next = Some(new_key);
+            }
+
+            length += 1;
+
+            if let Some(prev) = prev_key {
+                if !matches!(self.grammar.symbols[prev].symbol, Symbol::DocHead { .. }) {
+                    self.grammar.link_made(prev);
+                }
+            }
+        }
+
+        self.documents.get_mut(&doc_id).unwrap().length = length;
     }
 
     /// Returns the number of values in a document (counting run lengths).

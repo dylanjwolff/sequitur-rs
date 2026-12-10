@@ -1,64 +1,143 @@
+use crate::documents::SequiturDocuments;
+use crate::grammar::{is_rule_ref, is_sentinel, rule_id_of};
 use crate::sequitur::Sequitur;
-use crate::symbol::Symbol;
+use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use proptest::prelude::*;
 
-/// Extracts all digrams from the entire grammar for testing digram uniqueness.
-#[allow(dead_code)]
-fn extract_all_digrams<T: Clone + Eq + std::hash::Hash>(seq: &Sequitur<T>) -> Vec<(usize, usize)> {
-    let mut digrams = Vec::new();
+/// Checks exact digram uniqueness, rule utility, and refcount accuracy across `Sequitur<T>`.
+fn assert_sequitur_invariants<T: Clone + Eq + std::hash::Hash + std::fmt::Debug>(
+    seq: &Sequitur<T>,
+) {
+    let mut seen: HashSet<(u32, u32)> = HashSet::default();
+    let mut actual_counts: HashMap<u32, u32> = HashMap::default();
 
-    // Iterate through all rules
-    for (&_rule_id, &head_key) in seq.rules() {
-        let mut current = seq.grammar.symbols[head_key].next;
+    for (rule_id, meta) in seq.grammar.rules.iter().enumerate() {
+        if !meta.is_active() {
+            continue;
+        }
+        let rule_id = rule_id as u32;
+        let mut syms = Vec::new();
+        let mut cur = seq.grammar.nodes[meta.head as usize].next;
+        while cur != meta.tail {
+            let sym = seq.grammar.nodes[cur as usize].sym;
+            assert!(!is_sentinel(sym), "Unexpected sentinel in rule {rule_id}");
+            if is_rule_ref(sym) {
+                *actual_counts.entry(rule_id_of(sym)).or_insert(0) += 1;
+            }
+            syms.push(sym);
+            cur = seq.grammar.nodes[cur as usize].next;
+        }
 
-        while let Some(key) = current {
-            if let Some(next_key) = seq.grammar.symbols[key].next {
-                // Skip RuleHead -> X and X -> RuleTail digrams
-                let is_head = matches!(seq.grammar.symbols[key].symbol, Symbol::RuleHead { .. });
-                let is_tail = matches!(seq.grammar.symbols[next_key].symbol, Symbol::RuleTail);
+        if rule_id != 0 {
+            assert!(syms.len() >= 2, "Rule {rule_id} has <2 symbols: {syms:?}");
+        }
 
-                if !is_head && !is_tail {
-                    // Create a representation of the digram
-                    let first_id = get_symbol_id(&seq.grammar.symbols[key].symbol);
-                    let second_id = get_symbol_id(&seq.grammar.symbols[next_key].symbol);
-                    digrams.push((first_id, second_id));
-                }
-
-                current = Some(next_key);
-            } else {
-                break;
+        for i in 0..syms.len().saturating_sub(1) {
+            let pair = (syms[i], syms[i + 1]);
+            if !seen.insert(pair) {
+                let is_self_overlap = i > 0 && syms[i - 1] == syms[i] && syms[i] == syms[i + 1];
+                assert!(
+                    is_self_overlap,
+                    "Duplicate digram {pair:?} found in rule {rule_id} (body: {syms:?})"
+                );
             }
         }
     }
 
-    digrams
-}
-
-/// Gets a unique identifier for a symbol for digram comparison.
-#[allow(dead_code)]
-fn get_symbol_id<T>(symbol: &Symbol<T>) -> usize {
-    match symbol {
-        Symbol::Value(_) => 0, // Simplified: all values get same ID for this test
-        Symbol::RuleRef { rule_id } => (*rule_id as usize) + 1000,
-        Symbol::RuleHead { rule_id, .. } => (*rule_id as usize) + 2000,
-        Symbol::RuleTail => 3000,
-        Symbol::DocHead { .. } => 4000,
-        Symbol::DocTail => 5000,
+    for (rule_id, meta) in seq.grammar.rules.iter().enumerate() {
+        if !meta.is_active() || rule_id == 0 {
+            continue;
+        }
+        let actual = *actual_counts.get(&(rule_id as u32)).unwrap_or(&0);
+        assert_eq!(
+            meta.count, actual,
+            "Rule {rule_id} stored count {} != actual {actual}",
+            meta.count
+        );
+        assert!(
+            actual >= 2,
+            "Rule {rule_id} has count {actual}, violates rule utility"
+        );
     }
 }
 
-/// Gets the reference count for a rule.
-fn get_rule_count<T>(seq: &Sequitur<T>, head_key: slotmap::DefaultKey) -> u32 {
-    if let Symbol::RuleHead { count, .. } = seq.grammar.symbols[head_key].symbol {
-        count
-    } else {
-        0
+/// Checks roundtrip, rule utility, refcount accuracy, and digram uniqueness across `SequiturDocuments`.
+fn assert_documents_invariants(docs: &SequiturDocuments<u8, u32>, inputs: &[(u32, Vec<u8>)]) {
+    let mut expected_by_doc = HashMap::<u32, Vec<u8>>::default();
+    for (doc_id, data) in inputs {
+        expected_by_doc
+            .entry(*doc_id)
+            .or_default()
+            .extend_from_slice(data);
+    }
+    for (doc_id, expected) in &expected_by_doc {
+        let reconstructed: Vec<u8> = docs
+            .iter_document(doc_id)
+            .expect("Document should exist")
+            .copied()
+            .collect();
+        assert_eq!(
+            &reconstructed, expected,
+            "Roundtrip failed for doc {doc_id}"
+        );
+    }
+
+    let mut actual_counts = HashMap::<u32, u32>::default();
+    let mut seen_digrams: HashSet<(u32, u32)> = HashSet::default();
+
+    let mut check_chain = |head: u32, tail: u32, label: &str| {
+        let mut syms = Vec::new();
+        let mut cur = docs.grammar.nodes[head as usize].next;
+        while cur != tail {
+            let sym = docs.grammar.nodes[cur as usize].sym;
+            assert!(!is_sentinel(sym), "Unexpected sentinel in {label}");
+            if is_rule_ref(sym) {
+                *actual_counts.entry(rule_id_of(sym)).or_insert(0) += 1;
+            }
+            syms.push(sym);
+            cur = docs.grammar.nodes[cur as usize].next;
+        }
+        for i in 0..syms.len().saturating_sub(1) {
+            let pair = (syms[i], syms[i + 1]);
+            if !seen_digrams.insert(pair) {
+                let is_self_overlap = i > 0 && syms[i - 1] == syms[i] && syms[i] == syms[i + 1];
+                assert!(
+                    is_self_overlap,
+                    "Duplicate digram {pair:?} in {label} (body: {syms:?})"
+                );
+            }
+        }
+    };
+
+    for (doc_id, &idx) in &docs.documents {
+        let info = docs.doc_infos[idx];
+        check_chain(info.head, info.tail, &format!("doc {doc_id}"));
+    }
+    for (rule_id, meta) in docs.grammar.rules.iter().enumerate() {
+        if meta.is_active() {
+            check_chain(meta.head, meta.tail, &format!("rule {rule_id}"));
+        }
+    }
+
+    for (rule_id, meta) in docs.grammar.rules.iter().enumerate() {
+        if !meta.is_active() {
+            continue;
+        }
+        let actual = *actual_counts.get(&(rule_id as u32)).unwrap_or(&0);
+        assert_eq!(
+            meta.count, actual,
+            "Rule {rule_id} stored count {} != actual {actual}",
+            meta.count
+        );
+        assert!(
+            actual >= 2,
+            "Rule {rule_id} has count {actual}, violates rule utility"
+        );
     }
 }
 
 proptest! {
     /// Property 1: Roundtrip fidelity
-    /// The reconstructed sequence must exactly match the input.
     #[test]
     fn prop_roundtrip(input: Vec<u8>) {
         let mut seq = Sequitur::new();
@@ -69,7 +148,6 @@ proptest! {
     }
 
     /// Property 2: Length preservation
-    /// The iterator must yield exactly as many items as were added.
     #[test]
     fn prop_length_preserved(input: Vec<u8>) {
         let mut seq = Sequitur::new();
@@ -81,53 +159,43 @@ proptest! {
     }
 
     /// Property 3: Rule utility constraint
-    /// Every rule (except Rule 0) must be used at least twice.
     #[test]
     fn prop_rule_utility(input: Vec<u8>) {
         let mut seq = Sequitur::new();
         seq.extend(input);
 
-        for (&rule_id, &head_key) in seq.rules() {
-            if rule_id != 0 {  // Skip root rule
-                let count = get_rule_count(&seq, head_key);
+        for (rule_id, meta) in seq.grammar.rules.iter().enumerate() {
+            if rule_id != 0 && meta.is_active() {
                 prop_assert!(
-                    count >= 2,
+                    meta.count >= 2,
                     "Rule {} has count {}, expected >= 2",
                     rule_id,
-                    count
+                    meta.count
                 );
             }
         }
     }
 
     /// Property 4: Non-empty rules
-    /// Rules should not be empty (should have at least one symbol between head and tail).
     #[test]
     fn prop_nonempty_rules(input: Vec<u8>) {
         let mut seq = Sequitur::new();
         seq.extend(input);
 
-        for (&rule_id, &head_key) in seq.rules() {
-            if rule_id != 0 {
-                let first = seq.grammar.symbols[head_key].next.expect("Rule should have content");
-                prop_assert!(
-                    !matches!(seq.grammar.symbols[first].symbol, Symbol::RuleTail),
-                    "Rule {} is empty",
-                    rule_id
-                );
+        for (rule_id, meta) in seq.grammar.rules.iter().enumerate() {
+            if rule_id != 0 && meta.is_active() {
+                let first = seq.grammar.nodes[meta.head as usize].next;
+                prop_assert_ne!(first, meta.tail, "Rule {} is empty", rule_id);
             }
         }
     }
 
     /// Property 5: Small inputs don't create unnecessary rules
-    /// Very short inputs shouldn't create complex grammars.
     #[test]
     fn prop_small_input_simple_grammar(input in prop::collection::vec(any::<u8>(), 0..10)) {
         let mut seq = Sequitur::new();
         seq.extend(input.clone());
 
-        // For inputs < 10, we shouldn't have too many rules
-        // This is a heuristic, not a hard constraint
         let rule_count = seq.rules().len();
         prop_assert!(
             rule_count <= input.len() + 1,
@@ -138,7 +206,6 @@ proptest! {
     }
 
     /// Property 6: Incremental vs batch equivalence
-    /// Adding items one-by-one should produce the same result as extend.
     #[test]
     fn prop_incremental_equivalence(input: Vec<u8>) {
         let mut seq1 = Sequitur::new();
@@ -153,6 +220,94 @@ proptest! {
 
         prop_assert_eq!(result1, result2);
     }
+
+    /// Property 7: Digram uniqueness + rule utility + exact refcounts on small alphabet
+    #[test]
+    fn prop_digram_uniqueness(input in prop::collection::vec(0u8..6, 0..300)) {
+        let mut seq = Sequitur::new();
+        seq.extend(input.clone());
+
+        let reconstructed: Vec<u8> = seq.iter().copied().collect();
+        prop_assert_eq!(reconstructed, input);
+        assert_sequitur_invariants(&seq);
+    }
+
+    /// Property 8: Multi-document SequiturDocuments roundtrip, rule utility, and digram uniqueness
+    #[test]
+    fn prop_documents_invariants(
+        docs_in in prop::collection::vec((0u32..5, prop::collection::vec(0u8..8, 0..80)), 1..12)
+    ) {
+        let mut docs = SequiturDocuments::new();
+        for (doc_id, data) in &docs_in {
+            docs.extend_document(*doc_id, data.iter().copied());
+        }
+        assert_documents_invariants(&docs, &docs_in);
+    }
+
+    /// Property 9: `extend_from_slice`, `extend`, and incremental `push` + `flush` produce
+    /// identical grammars and lossless mid-replay `iter()` even before `flush()`.
+    #[test]
+    fn prop_slice_and_push_equivalence(input in prop::collection::vec(0u8..5, 0..400)) {
+        let mut seq_iter = Sequitur::new();
+        seq_iter.extend(input.iter().copied());
+
+        let mut seq_slice = Sequitur::new();
+        seq_slice.extend_from_slice(&input);
+
+        let mut seq_push = Sequitur::new();
+        for &b in &input {
+            seq_push.push(b);
+        }
+        // Verify lossless iteration and exact length BEFORE flushing in-flight replay!
+        let mid_iter: Vec<u8> = seq_push.iter().copied().collect();
+        prop_assert_eq!(&mid_iter, &input);
+        prop_assert_eq!(seq_push.iter().len(), input.len());
+        let _ = seq_push.stats();
+
+        seq_push.flush();
+
+        let s_iter = seq_iter.stats();
+        let s_slice = seq_slice.stats();
+        let s_push = seq_push.stats();
+        prop_assert_eq!(s_iter.grammar_symbols, s_slice.grammar_symbols);
+        prop_assert_eq!(s_iter.num_rules, s_slice.num_rules);
+        prop_assert_eq!(s_iter.grammar_symbols, s_push.grammar_symbols);
+        prop_assert_eq!(s_iter.num_rules, s_push.num_rules);
+
+        assert_sequitur_invariants(&seq_slice);
+        assert_sequitur_invariants(&seq_push);
+    }
+
+    /// Property 10: `SequiturDocuments::extend_document_from_slice` and `push_to_document`
+    /// produce identical grammars and lossless mid-replay `iter_document()`.
+    #[test]
+    fn prop_documents_slice_and_push_equivalence(
+        docs_in in prop::collection::vec((0u32..4, prop::collection::vec(0u8..4, 1..150)), 1..10)
+    ) {
+        let mut d_slice = SequiturDocuments::new();
+        let mut d_push = SequiturDocuments::new();
+        for (doc_id, data) in &docs_in {
+            d_slice.extend_document_from_slice(*doc_id, data);
+            for &b in data {
+                d_push.push_to_document(*doc_id, b);
+            }
+        }
+        // Check lossless roundtrip BEFORE calling flush() on `d_push`!
+        for (doc_id, _) in &docs_in {
+            let expected: Vec<u8> = d_slice.iter_document(doc_id).unwrap().copied().collect();
+            let got: Vec<u8> = d_push.iter_document(doc_id).unwrap().copied().collect();
+            prop_assert_eq!(got, expected);
+        }
+        d_push.flush();
+
+        let st_slice = d_slice.overall_stats();
+        let st_push = d_push.overall_stats();
+        prop_assert_eq!(st_slice.total_grammar_symbols, st_push.total_grammar_symbols);
+        prop_assert_eq!(st_slice.num_rules, st_push.num_rules);
+
+        assert_documents_invariants(&d_slice, &docs_in);
+        assert_documents_invariants(&d_push, &docs_in);
+    }
 }
 
 /// Bolero fuzz test: No panics on arbitrary input
@@ -163,38 +318,24 @@ fn fuzz_no_panic() {
         let mut seq = Sequitur::new();
         seq.extend(input.iter().copied());
 
-        // Verify basic operations don't panic
         let _ = seq.len();
         let _ = seq.is_empty();
         let _count = seq.iter().count();
 
-        // Roundtrip should work
         let reconstructed: Vec<u8> = seq.iter().copied().collect();
         assert_eq!(reconstructed.len(), input.len());
         assert_eq!(reconstructed, *input);
     });
 }
 
-/// Bolero fuzz test: Rule utility is always maintained
+/// Bolero fuzz test: Rule utility and digram uniqueness are always maintained
 #[cfg(test)]
 #[test]
 fn fuzz_rule_utility() {
     bolero::check!().with_type::<Vec<u8>>().for_each(|input| {
         let mut seq = Sequitur::new();
         seq.extend(input.iter().copied());
-
-        // Check rule utility constraint
-        for (&rule_id, &head_key) in seq.rules() {
-            if rule_id != 0 {
-                let count = get_rule_count(&seq, head_key);
-                assert!(
-                    count >= 2,
-                    "Rule {} has count {}, violates rule utility constraint",
-                    rule_id,
-                    count
-                );
-            }
-        }
+        assert_sequitur_invariants(&seq);
     });
 }
 
@@ -207,42 +348,71 @@ mod unit_tests {
         let mut seq = Sequitur::new();
         seq.extend(vec!['a', 'b', 'a', 'b']);
 
-        // Should create a rule for "ab"
         assert!(
             seq.rules().len() >= 2,
             "Should have created at least one rule"
         );
 
-        // Verify roundtrip
         let result: Vec<char> = seq.iter().copied().collect();
         assert_eq!(result, vec!['a', 'b', 'a', 'b']);
+        assert_sequitur_invariants(&seq);
     }
 
     #[test]
     fn test_nested_rules() {
         let mut seq = Sequitur::new();
-        // Pattern that should create nested rules: abcabcabcabc
         seq.extend("abcabcabcabc".chars());
 
-        // Should have multiple rules
         assert!(seq.rules().len() > 2, "Should have created nested rules");
 
-        // Verify roundtrip
         let result: String = seq.iter().collect();
         assert_eq!(result, "abcabcabcabc");
+        assert_sequitur_invariants(&seq);
     }
 
     #[test]
     fn test_all_rules_used_twice() {
         let mut seq = Sequitur::new();
         seq.extend("abracadabra".chars());
+        assert_sequitur_invariants(&seq);
+    }
 
-        // Verify rule utility for all rules
-        for (&rule_id, &head_key) in seq.rules() {
-            if rule_id != 0 {
-                let count = get_rule_count(&seq, head_key);
-                assert!(count >= 2, "Rule {} only used {} times", rule_id, count);
-            }
+    #[test]
+    fn test_sequitur_types_are_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Sequitur<u32>>();
+        assert_send::<SequiturDocuments<u32, u64>>();
+    }
+
+    #[test]
+    fn test_speculative_replay_candidate_switch_and_mid_replay_iter() {
+        let mut docs = SequiturDocuments::<u32, u64>::new();
+        // Two long patterns sharing a 20-element prefix and diverging afterward.
+        let mut pat_a: Vec<u32> = (0..20).collect();
+        pat_a.extend(100..130);
+        let mut pat_b: Vec<u32> = (0..20).collect();
+        pat_b.extend(200..230);
+
+        for i in 0..6u64 {
+            docs.extend_document_from_slice(i * 2, &pat_a);
+            docs.extend_document_from_slice(i * 2 + 1, &pat_b);
         }
+        // Stream a partial prefix of pat_b incrementally without flushing.
+        let doc_id = 100u64;
+        for &v in &pat_b[..35] {
+            docs.push_to_document(doc_id, v);
+        }
+        let partial: Vec<u32> = docs.iter_document(&doc_id).unwrap().copied().collect();
+        assert_eq!(partial, pat_b[..35]);
+        assert_eq!(docs.document_len(&doc_id), Some(35));
+        assert!(docs.document_stats(&doc_id).unwrap().document_symbols > 0);
+
+        // Finish streaming the rest and verify exact roundtrip + invariants.
+        for &v in &pat_b[35..] {
+            docs.push_to_document(doc_id, v);
+        }
+        docs.flush();
+        let full: Vec<u32> = docs.iter_document(&doc_id).unwrap().copied().collect();
+        assert_eq!(full, pat_b);
     }
 }
