@@ -15,7 +15,12 @@ ahash = "0.8"
 proptest = "1.0"
 bolero = "0.11"
 criterion = "0.5"
+gungraun = "0.20.1"
 
 [[bench]]
 name = "compression"
+harness = false
+
+[[bench]]
+name = "gungraun_benchmarks"
 harness = false

@@ -1,0 +1,84 @@
+name: Benchmarks (Gungraun)
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gungraun:
+    name: Gungraun (Valgrind/Callgrind)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Gungraun runner and Valgrind
+        uses: gungraun/setup-gungraun@v1
+        with:
+          runner-version: auto
+          valgrind-version: auto
+
+      - name: Restore Gungraun baseline cache
+        uses: actions/cache/restore@v4
+        with:
+          path: target/gungraun
+          key: gungraun-baseline-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            gungraun-baseline-${{ runner.os }}-${{ github.base_ref || github.ref_name }}-
+
+      - name: Run Gungraun benchmarks (update baseline on main/master)
+        if: github.event_name == 'push'
+        run: |
+          set -o pipefail
+          cargo bench --bench gungraun_benchmarks -- --save-baseline=base 2>&1 | tee gungraun_output.txt
+
+      - name: Save Gungraun baseline cache
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: target/gungraun
+          key: gungraun-baseline-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+
+      - name: Run Gungraun benchmarks (compare against baseline on PR / manual)
+        if: github.event_name != 'push'
+        run: |
+          set -o pipefail
+          if [ -d target/gungraun ] && [ -n "$(ls -A target/gungraun 2>/dev/null)" ]; then
+            cargo bench --bench gungraun_benchmarks -- --baseline=base 2>&1 | tee gungraun_output.txt
+          else
+            cargo bench --bench gungraun_benchmarks 2>&1 | tee gungraun_output.txt
+          fi
+
+      - name: Publish Gungraun summary
+        if: always() && hashFiles('gungraun_output.txt') != ''
+        run: |
+          {
+            echo "## Gungraun Benchmark Results (Valgrind/Callgrind)"
+            echo ""
+            echo '```text'
+            sed 's/\x1b\[[0-9;]*m//g' gungraun_output.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Callgrind profiles
+        if: always() && hashFiles('target/gungraun/**') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gungraun-profiles
+          path: target/gungraun
+          retention-days: 14

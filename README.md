@@ -91,9 +91,22 @@ Analyze and losslessly verify a logged `.sqtr` trace offline across `SequiturDoc
 
 ### Benchmarks
 
+#### Deterministic Benchmarks in CI ([Gungraun](https://github.com/gungraun/gungraun))
+
+CI runs [`benches/gungraun_benchmarks.rs`](benches/gungraun_benchmarks.rs) via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml) using Valgrind/Callgrind instruction counts and cache simulation (immune to noisy neighbors on shared runners). On pushes to `main`/`master` it updates the cached baseline; on PRs it compares against that baseline and publishes the diff in the job summary.
+
+To run Gungraun benchmarks locally (requires Linux + Valgrind + matching `gungraun-runner`):
+
 ```bash
-# Core sequitur-rs benchmarks
-cargo bench
+cargo install --locked gungraun-runner --version 0.20.1
+cargo bench --bench gungraun_benchmarks
+```
+
+#### Wall-Clock Microbenchmarks (Criterion)
+
+```bash
+# Core sequitur-rs wall-clock benchmarks
+cargo bench --bench compression
 
 # Trace compression benchmarks (synthetic or real logged .sqtr trace)
 cargo bench -p sequitur-trace
