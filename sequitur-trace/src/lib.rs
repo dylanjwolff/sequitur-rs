@@ -34,8 +34,10 @@ pub use compiler::{
 };
 pub use recorder::{ExecDelta, GrammarBackend, RecorderStats, RecordingMode, TraceRecorder};
 pub use trace_log::{
-    compress_traces_offline, AlgorithmSummary, OfflineCompressionReport, TraceExecution,
-    TraceLogReader, TraceLogWriter, REPAIR_TRACE_SEPARATOR,
+    build_repair_grammar_from_traces, compress_traces_offline, evaluate_seeded_workflow,
+    load_repair_grammar, save_repair_grammar, AlgorithmSummary, OfflineCompressionReport,
+    SeededComparisonReport, SeededEvalSummary, TraceExecution, TraceLogReader, TraceLogWriter,
+    REPAIR_TRACE_SEPARATOR,
 };
 
 #[cfg(test)]

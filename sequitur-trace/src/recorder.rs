@@ -14,7 +14,7 @@
 //!   *compressed* grammar size even for arbitrarily long individual traces.
 
 use crate::trace_log::TraceLogWriter;
-use sequitur_rs::{SequiturDocuments, SequiturDocumentsRle};
+use sequitur_rs::{RepairDocuments, SequiturDocuments, SequiturDocumentsRle};
 use std::io;
 use std::path::Path;
 
@@ -115,6 +115,14 @@ pub struct RecorderStats {
     pub total_grammar_units: usize,
     pub num_rules: usize,
     pub compression_ratio_pct: f64,
+    /// Number of initial-corpus executions preloaded from a RePair seed grammar (`0` if unseeded).
+    pub seeded_executions: usize,
+    /// Total branches belonging to the preloaded seed grammar.
+    pub seeded_branches: usize,
+    /// Grammar units present immediately after loading the seed grammar.
+    pub seeded_grammar_units: usize,
+    /// Number of shared rules present immediately after loading the seed grammar.
+    pub seeded_rules: usize,
 }
 
 /// State of an in-flight incremental execution.
@@ -130,6 +138,11 @@ pub struct TraceRecorder {
     backend: GrammarBackend,
     store: GrammarStore,
     next_exec_id: u64,
+    recorded_executions: usize,
+    seeded_executions: usize,
+    seeded_branches: usize,
+    seeded_grammar_units: usize,
+    seeded_rules: usize,
     active_incremental: Option<ActiveIncrementalExec>,
     prev_grammar_units: usize,
     log_writer: Option<TraceLogWriter>,
@@ -153,6 +166,11 @@ impl TraceRecorder {
             backend,
             store,
             next_exec_id: 0,
+            recorded_executions: 0,
+            seeded_executions: 0,
+            seeded_branches: 0,
+            seeded_grammar_units: 0,
+            seeded_rules: 0,
             active_incremental: None,
             prev_grammar_units: 0,
             log_writer: None,
@@ -160,6 +178,34 @@ impl TraceRecorder {
             record_deltas: true,
             max_branches_per_exec: None,
         }
+    }
+
+    /// Creates a new `Sequitur` recorder pre-seeded with an offline RePair grammar
+    /// built from an initial fuzzing corpus.
+    pub fn from_seed_grammar(repair_docs: RepairDocuments<u32, u64>) -> Self {
+        let mut rec = Self::new(GrammarBackend::Sequitur);
+        rec.load_seed_grammar(repair_docs);
+        rec
+    }
+
+    /// Replaces the underlying grammar store with a live `SequiturDocuments`
+    /// initialized from an offline `RepairDocuments` corpus grammar.
+    ///
+    /// Subsequent online fuzzing executions receive fresh `exec_id`s past the
+    /// seeded corpus document IDs and immediately reuse the pre-warmed RePair rules.
+    pub fn load_seed_grammar(&mut self, repair_docs: RepairDocuments<u32, u64>) {
+        let max_doc_id = repair_docs.documents().iter().map(|(id, _, _)| *id).max();
+        let docs = SequiturDocuments::from_repair_documents(repair_docs);
+        let st = docs.overall_stats();
+        self.backend = GrammarBackend::Sequitur;
+        self.store = GrammarStore::Standard(Box::new(docs));
+        self.next_exec_id = max_doc_id.map_or(0, |m| m.saturating_add(1));
+        self.recorded_executions = 0;
+        self.seeded_executions = st.num_documents;
+        self.seeded_branches = st.total_input_length;
+        self.seeded_grammar_units = st.total_grammar_symbols;
+        self.seeded_rules = st.num_rules;
+        self.prev_grammar_units = st.total_grammar_symbols;
     }
 
     /// Enables streaming raw execution traces to a binary `.sqtr` file.
@@ -193,6 +239,7 @@ impl TraceRecorder {
 
         let exec_id = self.next_exec_id;
         self.next_exec_id += 1;
+        self.recorded_executions += 1;
 
         if let Some(writer) = self.log_writer.as_mut() {
             let _ = writer.write_execution(exec_id, slice);
@@ -224,6 +271,7 @@ impl TraceRecorder {
     pub fn begin_incremental_exec(&mut self) -> u64 {
         let exec_id = self.next_exec_id;
         self.next_exec_id += 1;
+        self.recorded_executions += 1;
         self.active_incremental = Some(ActiveIncrementalExec {
             exec_id,
             branches: 0,
@@ -337,11 +385,15 @@ impl TraceRecorder {
                 let s = docs.overall_stats();
                 RecorderStats {
                     backend: self.backend,
-                    num_executions: self.next_exec_id as usize,
+                    num_executions: self.seeded_executions + self.recorded_executions,
                     total_branches: s.total_input_length,
                     total_grammar_units: s.total_grammar_symbols,
                     num_rules: s.num_rules,
                     compression_ratio_pct: s.compression_ratio(),
+                    seeded_executions: self.seeded_executions,
+                    seeded_branches: self.seeded_branches,
+                    seeded_grammar_units: self.seeded_grammar_units,
+                    seeded_rules: self.seeded_rules,
                 }
             }
             GrammarStore::Rle(docs) => {
@@ -353,6 +405,10 @@ impl TraceRecorder {
                     total_grammar_units: s.total_grammar_nodes,
                     num_rules: s.num_rules,
                     compression_ratio_pct: s.compression_ratio(),
+                    seeded_executions: 0,
+                    seeded_branches: 0,
+                    seeded_grammar_units: 0,
+                    seeded_rules: 0,
                 }
             }
             GrammarStore::LogOnly {
@@ -365,6 +421,10 @@ impl TraceRecorder {
                 total_grammar_units: *total_input,
                 num_rules: 0,
                 compression_ratio_pct: if *total_input == 0 { 0.0 } else { 100.0 },
+                seeded_executions: 0,
+                seeded_branches: 0,
+                seeded_grammar_units: 0,
+                seeded_rules: 0,
             },
         }
     }

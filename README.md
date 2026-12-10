@@ -7,7 +7,7 @@ A Rust workspace implementing context-free grammar compression algorithms and LL
 - **`sequitur-rs`** (root crate):
   - **`Sequitur` / `SequiturDocuments`**: Incremental context-free grammar compression enforcing Digram Uniqueness and Rule Utility, with multi-document shared grammar support, slice fast paths (`extend_from_slice`, `extend_document_from_slice`), and explicit `flush()`.
   - **`SequiturRle` / `SequiturDocumentsRle`**: Run-length encoded Sequitur for sequences with long repeated runs.
-  - **`Repair`**: Offline O(n) Larsson & Moffat RePair grammar compressor.
+  - **`Repair` / `RepairDocuments`**: Offline O(n) Larsson & Moffat RePair grammar compressor (single-sequence and boundary-isolated multi-document), convertible directly into live `Sequitur::from_repair` / `SequiturDocuments::from_repair_documents` grammars with Rule-Utility pruning and pre-warmed speculative replay predictors.
 - **`sequitur-trace`** (`sequitur-trace/`):
   - **LLVM New Pass Manager plugin (`libsequitur_branch_pass.so`)**: Instruments conditional branches and `switch` edges across single- or multi-translation-unit C/C++ programs with globally unique `u32` branch IDs.
   - **In-process libFuzzer runtime (`libsequitur_trace.a` + `sequitur_fuzzer_wrap.o`)**: Wraps `LLVMFuzzerTestOneInput` via `-Wl,--wrap=LLVMFuzzerTestOneInput`, buffers taken branch IDs in a lock-free thread-local vector during each execution, and commits each execution as a separate document into a shared `SequiturDocuments` (or `SequiturDocumentsRle`) grammar in-process.
@@ -54,11 +54,34 @@ Runtime environment variables:
 - `SEQUITUR_BACKEND`: `sequitur` (default), `rle`, or `none` (log-only)
 - `SEQUITUR_MODE`: `buffered` (default, per-execution TLS buffer) or `incremental` (push directly into Sequitur on every branch with zero raw trace buffer — ideal for very long individual traces)
 - `SEQUITUR_INCREMENTAL`: `1` or `0` shorthand for `SEQUITUR_MODE=incremental` / `buffered` (you can also pass `--incremental` to `sequitur-trace build-fuzzer` to make incremental mode the binary's default)
+- `SEQUITUR_SEED_GRAMMAR`: optional `.sqgr` pre-built offline RePair grammar to seed `SequiturDocuments` at fuzzer startup
+- `SEQUITUR_SEED_CORPUS_LOG`: optional `.sqtr` initial-corpus trace log to preprocess via offline RePair at fuzzer startup
 - `SEQUITUR_TRACE_LOG`: optional `.sqtr` binary trace log output path
 - `SEQUITUR_STATS_OUT`: optional file path for summary stats (and per-exec deltas)
 - `SEQUITUR_RECORD_DELTAS`: `1` or `0` to toggle per-execution delta tracking
 - `SEQUITUR_MAX_BRANCHES`: optional per-execution branch cap
 - `SEQUITUR_QUIET`: `1` to suppress exit summary on stderr
+
+### RePair-Seeded Initial Corpus Workflow (`sequitur-trace`)
+
+Preprocess an initial fuzzing corpus offline with multi-document RePair to obtain a compact starting grammar, then load it into online `SequiturDocuments` during fuzzing:
+
+```bash
+# 1. Capture initial corpus branch traces
+SEQUITUR_BACKEND=none SEQUITUR_TRACE_LOG=corpus.sqtr \
+  ./zlib_uncompress_fuzzer -runs=0 corpus_dir/
+
+# 2. Build a compact binary RePair grammar (.sqgr) from the corpus traces
+./target/release/sequitur-trace build-grammar corpus.sqtr -o corpus.sqgr
+
+# 3. Fuzz online with Sequitur seeded from the RePair grammar
+SEQUITUR_BACKEND=sequitur SEQUITUR_SEED_GRAMMAR=corpus.sqgr \
+  ./zlib_uncompress_fuzzer -runs=5000 corpus_dir/
+
+# 4. Evaluate online-only vs. RePair-seeded vs. all-offline RePair on recorded traces
+./target/release/sequitur-trace eval-seeded corpus.sqtr fuzz.sqtr
+./target/release/sequitur-trace eval-seeded combined.sqtr --split 500
+```
 
 Analyze and losslessly verify a logged `.sqtr` trace offline across `SequiturDocuments`, `SequiturDocumentsRle`, and `Repair`:
 

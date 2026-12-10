@@ -1,4 +1,5 @@
 use crate::grammar::{Grammar, RulesView};
+use crate::repair::RepairDocuments;
 use ahash::AHashMap as HashMap;
 use std::hash::Hash;
 
@@ -69,6 +70,49 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
             grammar: Grammar::new(),
             doc_infos: Vec::new(),
             documents: HashMap::default(),
+            last_doc: None,
+        }
+    }
+
+    /// Builds a live online [`SequiturDocuments`] grammar initialized from an
+    /// offline [`RepairDocuments`] corpus (compressing `repair_docs` first if
+    /// not yet compressed).
+    ///
+    /// Ideal for fuzzing workflows: compress traces from an initial seed corpus
+    /// offline with RePair (achieving a globally better rule dictionary), load
+    /// the resulting grammar into `SequiturDocuments` with pre-warmed replay
+    /// predictors, and continue compressing incoming fuzzing executions online.
+    pub fn from_repair_documents(mut repair_docs: RepairDocuments<T, DocId>) -> Self {
+        if !repair_docs.is_compressed() {
+            repair_docs.compress();
+        }
+        let parts = repair_docs.into_parts();
+        let seq_refs: Vec<&[u32]> = parts
+            .docs
+            .iter()
+            .map(|(_, seq, _)| seq.as_slice())
+            .collect();
+        let (grammar, endpoints) =
+            Grammar::from_repair_parts(parts.terminals, &parts.rules, &seq_refs, false);
+
+        let mut doc_infos = Vec::with_capacity(parts.docs.len());
+        let mut documents = HashMap::default();
+        documents.reserve(parts.docs.len());
+        for (idx, ((doc_id, _seq, orig_len), (head, tail))) in
+            parts.docs.into_iter().zip(endpoints).enumerate()
+        {
+            doc_infos.push(DocumentInfo {
+                head,
+                tail,
+                length: orig_len,
+            });
+            documents.insert(doc_id, idx);
+        }
+
+        Self {
+            grammar,
+            doc_infos,
+            documents,
             last_doc: None,
         }
     }
@@ -290,6 +334,14 @@ impl OverallStats {
         } else {
             (self.total_grammar_symbols as f64 / self.total_input_length as f64) * 100.0
         }
+    }
+}
+
+impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> From<RepairDocuments<T, DocId>>
+    for SequiturDocuments<T, DocId>
+{
+    fn from(repair_docs: RepairDocuments<T, DocId>) -> Self {
+        Self::from_repair_documents(repair_docs)
     }
 }
 

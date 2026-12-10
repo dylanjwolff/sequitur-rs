@@ -1,5 +1,6 @@
 use crate::documents::SequiturDocuments;
 use crate::grammar::{is_rule_ref, is_sentinel, rule_id_of};
+use crate::repair::{Repair, RepairDocuments};
 use crate::sequitur::Sequitur;
 use ahash::{AHashMap as HashMap, AHashSet as HashSet};
 use proptest::prelude::*;
@@ -322,6 +323,80 @@ proptest! {
         assert_documents_invariants(&d_slice, &docs_in);
         assert_documents_invariants(&d_push, &docs_in);
     }
+
+    /// Property 11: `Sequitur::from_repair` satisfies all Sequitur invariants
+    /// immediately after conversion and after online continuation.
+    #[test]
+    fn prop_from_repair_invariants_and_continuation(
+        prefix in prop::collection::vec(0u8..6, 0..250),
+        suffix in prop::collection::vec(0u8..6, 0..150),
+    ) {
+        let mut repair = Repair::new();
+        repair.extend_from_slice(&prefix);
+        repair.compress();
+
+        let mut seq = Sequitur::from_repair(repair);
+        let got_prefix: Vec<u8> = seq.iter().copied().collect();
+        prop_assert_eq!(&got_prefix, &prefix);
+        prop_assert_eq!(seq.len(), prefix.len());
+        assert_sequitur_invariants(&seq);
+
+        // Online continuation with slice fast path
+        seq.extend_from_slice(&suffix);
+        let mut expected = prefix.clone();
+        expected.extend_from_slice(&suffix);
+        let got_full: Vec<u8> = seq.iter().copied().collect();
+        prop_assert_eq!(&got_full, &expected);
+        let mut decoded = Vec::new();
+        seq.decode_into(&mut decoded);
+        prop_assert_eq!(&decoded, &expected);
+        assert_sequitur_invariants(&seq);
+    }
+
+    /// Property 12: `SequiturDocuments::from_repair_documents` preserves all corpus
+    /// documents, satisfies all Sequitur invariants, and supports online fuzzing
+    /// continuation (both slice and incremental push) on new and existing documents.
+    #[test]
+    fn prop_from_repair_documents_invariants_and_continuation(
+        corpus in prop::collection::vec((0u32..6, prop::collection::vec(0u8..6, 0..80)), 0..12),
+        fuzz in prop::collection::vec((0u32..10, prop::collection::vec(0u8..6, 0..80)), 0..10),
+    ) {
+        let mut rdocs = RepairDocuments::new();
+        for (doc_id, data) in &corpus {
+            rdocs.extend_document_from_slice(*doc_id, data);
+        }
+        rdocs.compress();
+
+        // Also exercise `from_parts` validation roundtrip (simulating disk reload).
+        let reloaded = RepairDocuments::from_parts(
+            rdocs.terminals().to_vec(),
+            rdocs.rules().to_vec(),
+            rdocs.documents().to_vec(),
+        )
+        .expect("from_parts should accept compressed RepairDocuments");
+
+        let mut sdocs_slice = SequiturDocuments::from_repair_documents(rdocs);
+        let mut sdocs_push = SequiturDocuments::from_repair_documents(reloaded);
+        assert_documents_invariants(&sdocs_slice, &corpus);
+        assert_documents_invariants(&sdocs_push, &corpus);
+
+        for (doc_id, data) in &fuzz {
+            sdocs_slice.extend_document_from_slice(*doc_id, data);
+            if data.is_empty() {
+                sdocs_push.extend_document(*doc_id, std::iter::empty());
+            } else {
+                for &b in data {
+                    sdocs_push.push_to_document(*doc_id, b);
+                }
+            }
+        }
+        sdocs_push.flush();
+
+        let mut all_inputs = corpus.clone();
+        all_inputs.extend(fuzz.iter().cloned());
+        assert_documents_invariants(&sdocs_slice, &all_inputs);
+        assert_documents_invariants(&sdocs_push, &all_inputs);
+    }
 }
 
 /// Bolero fuzz test: No panics on arbitrary input
@@ -428,5 +503,71 @@ mod unit_tests {
         docs.flush();
         let full: Vec<u32> = docs.iter_document(&doc_id).unwrap().copied().collect();
         assert_eq!(full, pat_b);
+    }
+
+    #[test]
+    fn test_repair_documents_no_cross_boundary_rules_and_empty_docs() {
+        let mut rdocs = RepairDocuments::<u32, u64>::new();
+        rdocs.extend_document_from_slice(0, &[]);
+        rdocs.extend_document_from_slice(1, &[10, 20, 30]);
+        rdocs.extend_document_from_slice(2, &[40, 50, 30]);
+        rdocs.extend_document_from_slice(3, &[40, 50, 10]);
+        rdocs.extend_document_from_slice(4, &[]);
+        rdocs.compress();
+
+        // `(30, 40)` occurs across doc 1->2 and doc 2->3 boundaries, but must NEVER become a rule!
+        // `(40, 50)` occurs inside doc 2 and doc 3, so it MUST become a rule.
+        assert_eq!(rdocs.rules().len(), 1);
+        assert_eq!(
+            rdocs
+                .iter_document(&0)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            Vec::<u32>::new()
+        );
+        assert_eq!(
+            rdocs
+                .iter_document(&1)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![10, 20, 30]
+        );
+        assert_eq!(
+            rdocs
+                .iter_document(&2)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![40, 50, 30]
+        );
+        assert_eq!(
+            rdocs
+                .iter_document(&3)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![40, 50, 10]
+        );
+        assert_eq!(
+            rdocs
+                .iter_document(&4)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            Vec::<u32>::new()
+        );
+
+        let mut sdocs = SequiturDocuments::from_repair_documents(rdocs);
+        sdocs.extend_document_from_slice(5, &[40, 50, 30, 40, 50]);
+        assert_eq!(
+            sdocs
+                .iter_document(&5)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![40, 50, 30, 40, 50]
+        );
     }
 }

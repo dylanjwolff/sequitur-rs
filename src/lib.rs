@@ -111,5 +111,5 @@ pub use rle_iter::RleSequiturIter;
 pub use rle_sequitur::{RleCompressionStats, SequiturRle};
 
 // RePair exports
-pub use repair::{Repair, RepairStats};
+pub use repair::{Repair, RepairDocumentIter, RepairDocuments, RepairDocumentsStats, RepairStats};
 pub use repair_iter::RepairIter;

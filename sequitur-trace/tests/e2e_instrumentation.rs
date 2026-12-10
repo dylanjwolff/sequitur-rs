@@ -7,7 +7,10 @@
 //! - In-process libFuzzer fuzzing loop (`-runs=N`) with shared Sequitur grammar
 //! - Trace logging to `.sqtr` and offline lossless roundtrip verification
 
-use sequitur_trace::{compress_traces_offline, FuzzerBuildConfig, TraceLogReader};
+use sequitur_trace::{
+    build_repair_grammar_from_traces, compress_traces_offline, evaluate_seeded_workflow,
+    save_repair_grammar, FuzzerBuildConfig, TraceLogReader,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -433,6 +436,99 @@ fn test_incremental_mode_runtime_flag_and_build_flag() {
     assert_eq!(parse_stats_file(&stats_override).kv["mode"], "buffered");
 }
 
+#[test]
+fn test_repair_seeded_corpus_workflow_e2e() {
+    let dir = tempdir().unwrap();
+    let helper_c = dir.path().join("helper.c");
+    let harness_c = dir.path().join("harness.c");
+    fs::write(&helper_c, TOY_HELPER_C).unwrap();
+    fs::write(&harness_c, TOY_HARNESS_C).unwrap();
+
+    let bin_path = dir.path().join("toy_seeded_fuzzer");
+    let mut cfg = FuzzerBuildConfig::new(&bin_path);
+    cfg.sources.push(helper_c);
+    cfg.sources.push(harness_c);
+    cfg.build(&dir.path().join("objs")).unwrap();
+
+    // Create a diverse initial corpus of 12 seeds exercising multiple branches.
+    let corpus = dir.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    let seeds: Vec<Vec<u8>> = (0u8..12)
+        .map(|i| {
+            let mut s = b"SEQ!0123456789abcdefghijklmnopqrstuvwxyz".to_vec();
+            s[0] = if i % 3 == 0 { b'S' } else { b'X' };
+            s[4 + (i as usize % 20)] = i.wrapping_mul(29);
+            s
+        })
+        .collect();
+    for (i, seed) in seeds.iter().enumerate() {
+        fs::write(corpus.join(format!("seed_{i:02}")), seed).unwrap();
+    }
+
+    // Stage 1: Collect initial corpus traces (log-only, -runs=0).
+    let corpus_sqtr = dir.path().join("corpus.sqtr");
+    let out = Command::new(&bin_path)
+        .arg("-runs=0")
+        .arg(&corpus)
+        .env("SEQUITUR_BACKEND", "none")
+        .env("SEQUITUR_TRACE_LOG", &corpus_sqtr)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "corpus trace collection failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let corpus_traces = TraceLogReader::open(&corpus_sqtr)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    assert!(corpus_traces.len() >= seeds.len());
+
+    // Stage 2: Build offline RePair grammar (.sqgr) from the initial corpus traces.
+    let corpus_sqgr = dir.path().join("corpus.sqgr");
+    let repair_docs = build_repair_grammar_from_traces(&corpus_traces);
+    save_repair_grammar(&corpus_sqgr, &repair_docs).unwrap();
+
+    // Stage 3: Run libFuzzer with SEQUITUR_SEED_GRAMMAR loaded into online Sequitur.
+    let seeded_stats = dir.path().join("seeded.stats");
+    let fuzz_sqtr = dir.path().join("fuzz.sqtr");
+    let out = Command::new(&bin_path)
+        .args(["-seed=7", "-runs=200", "-max_len=96"])
+        .arg(&corpus)
+        .env("SEQUITUR_BACKEND", "sequitur")
+        .env("SEQUITUR_SEED_GRAMMAR", &corpus_sqgr)
+        .env("SEQUITUR_STATS_OUT", &seeded_stats)
+        .env("SEQUITUR_TRACE_LOG", &fuzz_sqtr)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "seeded fuzzer run failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let parsed = parse_stats_file(&seeded_stats);
+    let seeded_execs: usize = parsed.kv["seeded_executions"].parse().unwrap();
+    let seeded_rules: usize = parsed.kv["seeded_rules"].parse().unwrap();
+    let total_execs: usize = parsed.kv["executions"].parse().unwrap();
+    let ratio: f64 = parsed.kv["compression_ratio_pct"].parse().unwrap();
+    assert_eq!(seeded_execs, corpus_traces.len());
+    assert!(seeded_rules > 0);
+    assert!(total_execs >= seeded_execs + 200);
+    assert!(ratio < 25.0, "expected <25% ratio, got {ratio:.2}%");
+
+    // Verify lossless A/B comparison on the recorded corpus + fuzz traces.
+    let fuzz_traces = TraceLogReader::open(&fuzz_sqtr)
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let report = evaluate_seeded_workflow(&corpus_traces, &fuzz_traces, true);
+    assert!(report.online_only.verified_roundtrip);
+    assert!(report.repair_seeded.verified_roundtrip);
+    assert!(report.repair_all_offline.verified_roundtrip);
+}
+
 /// Real OSS-Fuzz gate test against `madler/zlib` + `zlib_uncompress_fuzzer.cc`.
 ///
 /// Run with:
@@ -566,4 +662,31 @@ fn test_oss_fuzz_zlib() {
     assert!(offline.sequitur_docs.verified_roundtrip);
     assert!(offline.sequitur_docs_rle.verified_roundtrip);
     assert!(offline.repair_concat.verified_roundtrip);
+
+    // 3. Evaluate RePair-seeded initial-corpus preprocessing vs online-only Sequitur
+    //    (using the first 20% of executions as the initial corpus).
+    let split = (traces.len() / 5).max(1);
+    let seeded_report = evaluate_seeded_workflow(&traces[..split], &traces[split..], true);
+    assert!(seeded_report.online_only.verified_roundtrip);
+    assert!(seeded_report.repair_seeded.verified_roundtrip);
+    assert!(seeded_report.repair_all_offline.verified_roundtrip);
+    assert!(
+        seeded_report.repair_seeded.corpus_units <= seeded_report.online_only.corpus_units,
+        "RePair corpus preprocessing should not produce more corpus units than online Sequitur ({} vs {})",
+        seeded_report.repair_seeded.corpus_units,
+        seeded_report.online_only.corpus_units
+    );
+    eprintln!(
+        "[zlib seeded eval] corpus={} fuzz={} | online_only={:.2}% ({} units, {} rules) | repair_seeded={:.2}% ({} units, {} rules) | repair_all={:.2}% ({} units)",
+        seeded_report.corpus_execs,
+        seeded_report.fuzz_execs,
+        seeded_report.online_only.overall_ratio_pct,
+        seeded_report.online_only.total_units,
+        seeded_report.online_only.total_rules,
+        seeded_report.repair_seeded.overall_ratio_pct,
+        seeded_report.repair_seeded.total_units,
+        seeded_report.repair_seeded.total_rules,
+        seeded_report.repair_all_offline.overall_ratio_pct,
+        seeded_report.repair_all_offline.total_units,
+    );
 }

@@ -10,6 +10,7 @@
 //!   proportional to the *compressed* grammar even for huge single traces.
 
 use crate::recorder::{GrammarBackend, RecordingMode, TraceRecorder};
+use crate::trace_log::{build_repair_grammar_from_traces, load_repair_grammar, TraceLogReader};
 use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs::File;
@@ -121,6 +122,8 @@ pub extern "C" fn __sequitur_trace_branch(branch_id: u32) {
 /// - `SEQUITUR_BACKEND`: `sequitur` (default), `rle`, or `none`
 /// - `SEQUITUR_MODE`: `buffered` (default) or `incremental`
 /// - `SEQUITUR_INCREMENTAL`: `"1"`/`"true"` for incremental, `"0"`/`"false"` for buffered
+/// - `SEQUITUR_SEED_GRAMMAR`: optional `.sqgr` pre-built RePair grammar to seed `Sequitur`
+/// - `SEQUITUR_SEED_CORPUS_LOG`: optional `.sqtr` initial-corpus trace log to preprocess via RePair at startup
 /// - `SEQUITUR_TRACE_LOG`: optional output path for `.sqtr` binary trace log
 /// - `SEQUITUR_MAX_BRANCHES`: optional per-execution branch cap
 /// - `SEQUITUR_RECORD_DELTAS`: `"1"` or `"0"` to control per-exec delta tracking
@@ -141,6 +144,31 @@ pub extern "C" fn sequitur_trace_init_from_env() {
 
     let rec = global_recorder();
     let mut guard = rec.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Ok(grammar_path) = env::var("SEQUITUR_SEED_GRAMMAR") {
+        if !grammar_path.is_empty() {
+            match load_repair_grammar(&grammar_path) {
+                Ok(repair_docs) => guard.load_seed_grammar(repair_docs),
+                Err(err) => {
+                    eprintln!("[sequitur-trace] failed to load seed grammar {grammar_path}: {err}");
+                }
+            }
+        }
+    } else if let Ok(corpus_log_path) = env::var("SEQUITUR_SEED_CORPUS_LOG") {
+        if !corpus_log_path.is_empty() {
+            match TraceLogReader::open(&corpus_log_path).and_then(|r| r.read_all()) {
+                Ok(traces) => {
+                    let repair_docs = build_repair_grammar_from_traces(&traces);
+                    guard.load_seed_grammar(repair_docs);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[sequitur-trace] failed to load seed corpus log {corpus_log_path}: {err}"
+                    );
+                }
+            }
+        }
+    }
 
     if let Ok(path) = env::var("SEQUITUR_TRACE_LOG") {
         if !path.is_empty() {
@@ -239,6 +267,17 @@ pub extern "C" fn sequitur_trace_finish() {
                     "compression_ratio_pct={:.4}",
                     stats.compression_ratio_pct
                 );
+                if stats.seeded_executions > 0 {
+                    let new_rules = stats.num_rules as isize - stats.seeded_rules as isize;
+                    let fuzz_delta =
+                        stats.total_grammar_units as isize - stats.seeded_grammar_units as isize;
+                    let _ = writeln!(f, "seeded_executions={}", stats.seeded_executions);
+                    let _ = writeln!(f, "seeded_branches={}", stats.seeded_branches);
+                    let _ = writeln!(f, "seeded_grammar_units={}", stats.seeded_grammar_units);
+                    let _ = writeln!(f, "seeded_rules={}", stats.seeded_rules);
+                    let _ = writeln!(f, "new_rules={new_rules}");
+                    let _ = writeln!(f, "fuzz_delta_units={fuzz_delta}");
+                }
                 for d in guard.deltas() {
                     let _ = writeln!(
                         f,
@@ -259,16 +298,37 @@ pub extern "C" fn sequitur_trace_finish() {
         .unwrap_or(false);
 
     if !quiet && stats.num_executions > 0 {
-        eprintln!(
-            "[sequitur-trace] backend={} mode={} guards={} execs={} branches={} grammar_units={} rules={} ratio={:.2}%",
-            stats.backend.as_str(),
-            mode,
-            guards,
-            stats.num_executions,
-            stats.total_branches,
-            stats.total_grammar_units,
-            stats.num_rules,
-            stats.compression_ratio_pct
-        );
+        if stats.seeded_executions > 0 {
+            let new_rules = stats.num_rules as isize - stats.seeded_rules as isize;
+            let fuzz_delta =
+                stats.total_grammar_units as isize - stats.seeded_grammar_units as isize;
+            eprintln!(
+                "[sequitur-trace] backend={} mode={} guards={} execs={} (seeded={}) branches={} grammar_units={} (fuzz_delta={}) rules={} (seeded={}, new={}) ratio={:.2}%",
+                stats.backend.as_str(),
+                mode,
+                guards,
+                stats.num_executions,
+                stats.seeded_executions,
+                stats.total_branches,
+                stats.total_grammar_units,
+                fuzz_delta,
+                stats.num_rules,
+                stats.seeded_rules,
+                new_rules,
+                stats.compression_ratio_pct
+            );
+        } else {
+            eprintln!(
+                "[sequitur-trace] backend={} mode={} guards={} execs={} branches={} grammar_units={} rules={} ratio={:.2}%",
+                stats.backend.as_str(),
+                mode,
+                guards,
+                stats.num_executions,
+                stats.total_branches,
+                stats.total_grammar_units,
+                stats.num_rules,
+                stats.compression_ratio_pct
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 use crate::grammar::{Grammar, RulesView};
+use crate::repair::Repair;
 use std::hash::Hash;
 
 /// Main Sequitur data structure.
@@ -31,6 +32,31 @@ impl<T: Hash + Eq + Clone> Sequitur<T> {
             grammar,
             sequence_end: tail,
             length: 0,
+        }
+    }
+
+    /// Builds a live online [`Sequitur`] grammar initialized from an offline
+    /// [`Repair`] grammar (compressing `repair` first if not yet compressed).
+    ///
+    /// Rules with reference count `< 2` are inlined to enforce Sequitur's Rule
+    /// Utility invariant, all digrams are indexed to enforce Digram Uniqueness,
+    /// and the speculative rule-replay predictors are pre-warmed so subsequent
+    /// online `push` / `extend` calls immediately reuse the RePair dictionary.
+    pub fn from_repair(mut repair: Repair<T>) -> Self {
+        if !repair.is_compressed() {
+            repair.compress();
+        }
+        let length = repair.len();
+        let terminals = repair.values_dedup;
+        let rules = repair.rules;
+        let sequence = repair.sequence;
+        let seqs = [sequence.as_slice()];
+        let (grammar, endpoints) = Grammar::from_repair_parts(terminals, &rules, &seqs, true);
+        let (_head, tail) = endpoints[0];
+        Self {
+            grammar,
+            sequence_end: tail,
+            length,
         }
     }
 
@@ -126,6 +152,12 @@ impl CompressionStats {
         } else {
             (self.grammar_symbols as f64 / self.input_length as f64) * 100.0
         }
+    }
+}
+
+impl<T: Hash + Eq + Clone> From<Repair<T>> for Sequitur<T> {
+    fn from(repair: Repair<T>) -> Self {
+        Self::from_repair(repair)
     }
 }
 

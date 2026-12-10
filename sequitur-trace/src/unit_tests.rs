@@ -199,3 +199,64 @@ fn test_incremental_streaming_trace_log() {
         assert_eq!(&got.branches, expected);
     }
 }
+
+#[test]
+fn test_sqgr_grammar_save_load_and_seeded_recorder() {
+    use crate::trace_log::{
+        build_repair_grammar_from_traces, evaluate_seeded_workflow, load_repair_grammar,
+        save_repair_grammar,
+    };
+
+    let dir = tempdir().unwrap();
+    let sqgr_path = dir.path().join("corpus.sqgr");
+
+    let mut base: Vec<u32> = (2..62).map(|x| x * 2).collect();
+    let mut corpus = Vec::new();
+    for i in 0..8u64 {
+        let mut t = base.clone();
+        t[(i as usize * 7) % base.len()] ^= 1;
+        corpus.push(TraceExecution {
+            exec_id: i,
+            branches: t,
+        });
+    }
+    let mut fuzz = Vec::new();
+    for i in 0..16u64 {
+        let mut t = base.clone();
+        t[(i as usize * 5 + 3) % base.len()] ^= 1;
+        fuzz.push(TraceExecution {
+            exec_id: 100 + i,
+            branches: t,
+        });
+    }
+    base[0] ^= 1;
+
+    let repair_docs = build_repair_grammar_from_traces(&corpus);
+    save_repair_grammar(&sqgr_path, &repair_docs).unwrap();
+    let loaded = load_repair_grammar(&sqgr_path).unwrap();
+
+    let mut rec = TraceRecorder::from_seed_grammar(loaded);
+    let init_stats = rec.stats();
+    assert_eq!(init_stats.seeded_executions, corpus.len());
+    assert!(init_stats.seeded_rules > 0);
+
+    for exec in &fuzz {
+        rec.commit_trace(&exec.branches);
+    }
+    let final_stats = rec.stats();
+    assert_eq!(final_stats.num_executions, corpus.len() + fuzz.len());
+
+    // Lossless reconstruction of both seeded corpus docs and new fuzz docs
+    for (i, exec) in corpus.iter().enumerate() {
+        assert_eq!(rec.reconstruct_execution(i as u64).unwrap(), exec.branches);
+    }
+    for (j, exec) in fuzz.iter().enumerate() {
+        let id = (corpus.len() + j) as u64;
+        assert_eq!(rec.reconstruct_execution(id).unwrap(), exec.branches);
+    }
+
+    let report = evaluate_seeded_workflow(&corpus, &fuzz, true);
+    assert!(report.online_only.verified_roundtrip);
+    assert!(report.repair_seeded.verified_roundtrip);
+    assert!(report.repair_all_offline.verified_roundtrip);
+}

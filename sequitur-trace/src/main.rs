@@ -2,8 +2,9 @@
 //! libFuzzer targets, and compressing `.sqtr` branch trace logs offline.
 
 use sequitur_trace::{
-    compress_traces_offline, find_runtime_staticlib, fuzzer_wrap_incremental_obj_path,
-    fuzzer_wrap_obj_path, pass_plugin_path, FuzzerBuildConfig, TraceLogReader,
+    build_repair_grammar_from_traces, compress_traces_offline, evaluate_seeded_workflow,
+    find_runtime_staticlib, fuzzer_wrap_incremental_obj_path, fuzzer_wrap_obj_path,
+    pass_plugin_path, save_repair_grammar, FuzzerBuildConfig, TraceLogReader,
 };
 use std::env;
 use std::path::PathBuf;
@@ -19,6 +20,11 @@ fn print_usage() {
            rt-path                      Print path to libsequitur_trace.a\n\
            compress-log <file.sqtr> [--no-verify]\n\
                                         Compress a logged trace file with Sequitur, RLE, and RePair\n\
+           build-grammar <corpus.sqtr> -o <out.sqgr>\n\
+                                        Build an offline RePair grammar from initial corpus traces\n\
+           eval-seeded <corpus.sqtr> <fuzz.sqtr> [--no-verify]\n\
+           eval-seeded <combined.sqtr> --split <N> [--no-verify]\n\
+                                        Compare online-only Sequitur vs. RePair-seeded Sequitur\n\
            build-fuzzer -o <out> [--incremental] [-O0|-O2] [-I <dir>]... [--cflag <flag>]... <src>...\n\
                                         Instrument C/C++ sources and link with libFuzzer + runtime"
     );
@@ -75,6 +81,174 @@ fn cmd_compress_log(args: &[String]) {
             }
         );
         if verify && !summary.verified_roundtrip {
+            process::exit(2);
+        }
+    }
+}
+
+fn cmd_build_grammar(args: &[String]) {
+    let mut input: Option<&str> = None;
+    let mut output: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-o" {
+            i += 1;
+            if i >= args.len() {
+                eprintln!("Missing value after -o");
+                process::exit(1);
+            }
+            output = Some(&args[i]);
+        } else if input.is_none() {
+            input = Some(&args[i]);
+        } else {
+            eprintln!("Unexpected argument: {}", args[i]);
+            process::exit(1);
+        }
+        i += 1;
+    }
+
+    let (Some(in_path), Some(out_path)) = (input, output) else {
+        eprintln!("Usage: sequitur-trace build-grammar <corpus.sqtr> -o <out.sqgr>");
+        process::exit(1);
+    };
+
+    let traces = TraceLogReader::open(in_path)
+        .and_then(|r| r.read_all())
+        .unwrap_or_else(|e| {
+            eprintln!("Failed to read {in_path}: {e}");
+            process::exit(1);
+        });
+
+    let t0 = std::time::Instant::now();
+    let rdocs = build_repair_grammar_from_traces(&traces);
+    let elapsed = t0.elapsed();
+    let stats = rdocs.stats();
+    save_repair_grammar(out_path, &rdocs).unwrap_or_else(|e| {
+        eprintln!("Failed to save grammar to {out_path}: {e}");
+        process::exit(1);
+    });
+
+    println!(
+        "Built RePair grammar {out_path} from {in_path} in {elapsed:.2?}: \
+         docs={} branches={} repair_symbols={} repair_rules={} ratio={:.2}%",
+        stats.num_documents,
+        stats.total_input_length,
+        stats.total_grammar_symbols,
+        stats.num_rules,
+        stats.compression_ratio()
+    );
+}
+
+fn cmd_eval_seeded(args: &[String]) {
+    let verify = !args.iter().any(|a| a == "--no-verify");
+    let mut split_at: Option<usize> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--no-verify" => {}
+            "--split" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("Missing value after --split");
+                    process::exit(1);
+                }
+                split_at = Some(args[i].parse().unwrap_or_else(|_| {
+                    eprintln!("Invalid --split count: {}", args[i]);
+                    process::exit(1);
+                }));
+            }
+            arg => positional.push(arg),
+        }
+        i += 1;
+    }
+
+    let (corpus, fuzz) = if let Some(n) = split_at {
+        if positional.len() != 1 {
+            eprintln!(
+                "Usage: sequitur-trace eval-seeded <combined.sqtr> --split <N> [--no-verify]"
+            );
+            process::exit(1);
+        }
+        let all = TraceLogReader::open(positional[0])
+            .and_then(|r| r.read_all())
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to read {}: {e}", positional[0]);
+                process::exit(1);
+            });
+        let split = n.min(all.len());
+        (all[..split].to_vec(), all[split..].to_vec())
+    } else if positional.len() == 2 {
+        let corpus = TraceLogReader::open(positional[0])
+            .and_then(|r| r.read_all())
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to read {}: {e}", positional[0]);
+                process::exit(1);
+            });
+        let fuzz = TraceLogReader::open(positional[1])
+            .and_then(|r| r.read_all())
+            .unwrap_or_else(|e| {
+                eprintln!("Failed to read {}: {e}", positional[1]);
+                process::exit(1);
+            });
+        (corpus, fuzz)
+    } else {
+        eprintln!(
+            "Usage:\n  sequitur-trace eval-seeded <corpus.sqtr> <fuzz.sqtr> [--no-verify]\n  \
+             sequitur-trace eval-seeded <combined.sqtr> --split <N> [--no-verify]"
+        );
+        process::exit(1);
+    };
+
+    let report = evaluate_seeded_workflow(&corpus, &fuzz, verify);
+    println!(
+        "Corpus: {} execs ({} branches) | Fuzz: {} execs ({} branches) | Total: {} branches\n",
+        report.corpus_execs,
+        report.corpus_branches,
+        report.fuzz_execs,
+        report.fuzz_branches,
+        report.corpus_branches + report.fuzz_branches
+    );
+    println!(
+        "{:<24} {:>10} {:>10} {:>10} {:>10} {:>9} {:>10} {:>10} {:>9}",
+        "Workflow",
+        "CorpUnits",
+        "TotalUnits",
+        "CorpRules",
+        "NewRules",
+        "Overall%",
+        "FuzzMarg%",
+        "FuzzTime",
+        "Verified"
+    );
+    println!("{}", "-".repeat(110));
+
+    for s in [
+        &report.online_only,
+        &report.repair_seeded,
+        &report.repair_all_offline,
+    ] {
+        println!(
+            "{:<24} {:>10} {:>10} {:>10} {:>+10} {:>8.2}% {:>9.2}% {:>10.2?} {:>9}",
+            s.name,
+            s.corpus_units,
+            s.total_units,
+            s.corpus_rules,
+            s.new_rules_during_fuzz,
+            s.overall_ratio_pct,
+            s.fuzz_marginal_ratio_pct,
+            s.fuzz_elapsed,
+            if verify {
+                if s.verified_roundtrip {
+                    "ok"
+                } else {
+                    "MISMATCH"
+                }
+            } else {
+                "skipped"
+            }
+        );
+        if verify && !s.verified_roundtrip {
             process::exit(2);
         }
     }
@@ -177,6 +351,8 @@ fn main() {
             }
         },
         "compress-log" => cmd_compress_log(&args[1..]),
+        "build-grammar" => cmd_build_grammar(&args[1..]),
+        "eval-seeded" => cmd_eval_seeded(&args[1..]),
         "build-fuzzer" => cmd_build_fuzzer(&args[1..]),
         _ => {
             print_usage();

@@ -630,9 +630,407 @@ impl<T> Grammar<T> {
         self.nodes[tail as usize].prev = head;
         (head, tail)
     }
+
+    /// Splices `syms` directly between empty sentinels `head` and `tail`.
+    fn splice_fresh_chain(&mut self, head: u32, tail: u32, syms: &[u32]) {
+        if syms.is_empty() {
+            return;
+        }
+        let mut prev = head;
+        for &sym in syms {
+            let node = self.alloc_node(sym, prev, tail);
+            self.nodes[prev as usize].next = node;
+            prev = node;
+        }
+        self.nodes[tail as usize].prev = prev;
+    }
+
+    /// Expands a RePair symbol slice into Sequitur symbols (`terminal_id` or
+    /// `rule_ref(seq_rid)`), iteratively inlining any RePair rule mapped to `NONE`.
+    fn expand_repair_syms(
+        syms: &[u32],
+        num_terms: u32,
+        repair_rules: &[(u32, u32)],
+        repair_to_seq: &[u32],
+        stack: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        stack.clear();
+        for &s in syms.iter().rev() {
+            stack.push(s);
+        }
+        while let Some(s) = stack.pop() {
+            if s < num_terms {
+                out.push(s);
+            } else {
+                let r = (s - num_terms) as usize;
+                let mapped = repair_to_seq[r];
+                if mapped != NONE {
+                    out.push(rule_ref(mapped));
+                } else {
+                    let (l, r_sym) = repair_rules[r];
+                    stack.push(r_sym);
+                    stack.push(l);
+                }
+            }
+        }
+    }
 }
 
 impl<T: Hash + Eq + Clone> Grammar<T> {
+    /// Builds an invariant-valid `Grammar<T>` from an offline RePair grammar
+    /// (`terminals`, `repair_rules`, `sequences`), inlining rules with `count < 2`
+    /// to enforce Rule Utility, indexing all digrams (and repairing any boundary
+    /// collisions to enforce Digram Uniqueness), and pre-warming the speculative
+    /// rule-replay predictors.
+    ///
+    /// - When `has_root_rule_0` is `true`, `sequences` must contain 1 slice (loaded
+    ///   into Rule 0) and the returned `Vec` contains `[(rule_0_head, rule_0_tail)]`.
+    /// - When `has_root_rule_0` is `false`, each slice in `sequences` becomes an
+    ///   independent `SYM_DOC_HEAD..SYM_DOC_TAIL` document chain.
+    pub(crate) fn from_repair_parts(
+        terminals: Vec<T>,
+        repair_rules: &[(u32, u32)],
+        sequences: &[&[u32]],
+        has_root_rule_0: bool,
+    ) -> (Self, Vec<(u32, u32)>) {
+        let mut grammar = Self::new();
+        let num_terms = terminals.len() as u32;
+
+        // 1. Intern terminals in exact index order 0..num_terms.
+        grammar.terminals.reserve(terminals.len());
+        grammar.term_to_id.reserve(terminals.len());
+        grammar
+            .term_next_preds
+            .resize(terminals.len(), RulePred::EMPTY);
+        grammar
+            .hot_rule_by_first_sym
+            .resize(terminals.len(), [NONE; 2]);
+        for (idx, val) in terminals.into_iter().enumerate() {
+            grammar.terminals.push(val.clone());
+            grammar.term_to_id.insert(val, idx as u32);
+        }
+
+        // 2. Count exact reference counts of RePair rules across sequences + rules,
+        //    cascade-pruning any dead (`count == 0`) rules in reverse topological order.
+        let num_repair_rules = repair_rules.len();
+        let mut ref_count = vec![0u32; num_repair_rules];
+        for seq in sequences {
+            for &s in *seq {
+                if s >= num_terms {
+                    ref_count[(s - num_terms) as usize] += 1;
+                }
+            }
+        }
+        for &(l, r) in repair_rules {
+            if l >= num_terms {
+                ref_count[(l - num_terms) as usize] += 1;
+            }
+            if r >= num_terms {
+                ref_count[(r - num_terms) as usize] += 1;
+            }
+        }
+        for i in (0..num_repair_rules).rev() {
+            if ref_count[i] == 0 {
+                let (l, r) = repair_rules[i];
+                if l >= num_terms {
+                    ref_count[(l - num_terms) as usize] =
+                        ref_count[(l - num_terms) as usize].saturating_sub(1);
+                }
+                if r >= num_terms {
+                    ref_count[(r - num_terms) as usize] =
+                        ref_count[(r - num_terms) as usize].saturating_sub(1);
+                }
+            }
+        }
+
+        // Bottom-up exact `term_len` and `first_sym` for every RePair rule (DAG order).
+        let mut repair_term_len = vec![0u32; num_repair_rules];
+        let mut repair_first_sym = vec![NONE; num_repair_rules];
+        for (i, &(l, r)) in repair_rules.iter().enumerate() {
+            let ll = if l < num_terms {
+                1
+            } else {
+                repair_term_len[(l - num_terms) as usize]
+            };
+            let lr = if r < num_terms {
+                1
+            } else {
+                repair_term_len[(r - num_terms) as usize]
+            };
+            repair_term_len[i] = ll.saturating_add(lr);
+            repair_first_sym[i] = if l < num_terms {
+                l
+            } else {
+                repair_first_sym[(l - num_terms) as usize]
+            };
+        }
+
+        // 3. Allocate Rule 0 (for Sequitur), surviving rules (`ref_count >= 2`),
+        //    and document sentinels (for SequiturDocuments).
+        let mut chain_endpoints = Vec::with_capacity(sequences.len());
+        if has_root_rule_0 {
+            debug_assert_eq!(sequences.len(), 1);
+            let (r0, head, tail) = grammar.create_empty_rule();
+            debug_assert_eq!(r0, 0);
+            chain_endpoints.push((head, tail));
+        }
+
+        let mut repair_to_seq = vec![NONE; num_repair_rules];
+        let mut surviving_rules = Vec::new();
+        for (i, &cnt) in ref_count.iter().enumerate() {
+            if cnt >= 2 {
+                let (seq_rid, head, tail) = grammar.create_empty_rule();
+                grammar.rules[seq_rid as usize].count = cnt;
+                grammar.rules[seq_rid as usize].term_len = repair_term_len[i];
+                grammar.rule_cache[seq_rid as usize].first_sym = repair_first_sym[i];
+                repair_to_seq[i] = seq_rid;
+                surviving_rules.push((i, seq_rid, head, tail, false));
+            }
+        }
+
+        if !has_root_rule_0 {
+            for _ in sequences {
+                chain_endpoints.push(grammar.create_empty_document());
+            }
+        }
+
+        // 4. Expand each surviving rule body and document sequence, inlining all
+        //    `count == 1` RePair rules so Rule Utility holds immediately.
+        let mut stack = Vec::new();
+        let mut expanded = Vec::new();
+        for (repair_idx, _seq_rid, head, tail, is_two_sym) in &mut surviving_rules {
+            let (l, r) = repair_rules[*repair_idx];
+            Self::expand_repair_syms(
+                &[l, r],
+                num_terms,
+                repair_rules,
+                &repair_to_seq,
+                &mut stack,
+                &mut expanded,
+            );
+            *is_two_sym = expanded.len() == 2;
+            grammar.splice_fresh_chain(*head, *tail, &expanded);
+        }
+
+        for (seq, &(head, tail)) in sequences.iter().zip(&chain_endpoints) {
+            Self::expand_repair_syms(
+                seq,
+                num_terms,
+                repair_rules,
+                &repair_to_seq,
+                &mut stack,
+                &mut expanded,
+            );
+            grammar.splice_fresh_chain(head, tail, &expanded);
+        }
+
+        // 5. Populate `digram_index` (2-symbol complete rules first so `COMPLETE_RULE_BIT`
+        //    is immediately active) and resolve any rare digram collisions caused by inlining.
+        let mut pending_checks = Vec::new();
+        for &(_repair_idx, seq_rid, head, _tail, is_two_sym) in &surviving_rules {
+            if !is_two_sym {
+                continue;
+            }
+            let first = grammar.nodes[head as usize].next;
+            let second = grammar.nodes[first as usize].next;
+            let key = pack_digram(
+                grammar.nodes[first as usize].sym,
+                grammar.nodes[second as usize].sym,
+            );
+            if grammar
+                .digram_index
+                .lookup_or_insert(key, seq_rid | COMPLETE_RULE_BIT)
+                .is_some()
+            {
+                pending_checks.push(first);
+            }
+        }
+
+        let mut index_chain = |grammar: &mut Self, head: u32, tail: u32| {
+            let mut cur = grammar.nodes[head as usize].next;
+            while cur != tail {
+                let next = grammar.nodes[cur as usize].next;
+                if next == tail {
+                    break;
+                }
+                let s1 = grammar.nodes[cur as usize].sym;
+                let s2 = grammar.nodes[next as usize].sym;
+                let key = pack_digram(s1, s2);
+                if let Some(existing) = grammar.digram_index.lookup_or_insert(key, cur) {
+                    let is_self_overlap = existing == cur
+                        || (existing & COMPLETE_RULE_BIT == 0
+                            && (grammar.nodes[existing as usize].next == cur || next == existing));
+                    if !is_self_overlap {
+                        pending_checks.push(cur);
+                    }
+                }
+                cur = next;
+            }
+        };
+
+        for &(_repair_idx, _seq_rid, head, tail, is_two_sym) in &surviving_rules {
+            if !is_two_sym {
+                index_chain(&mut grammar, head, tail);
+            }
+        }
+        for &(head, tail) in &chain_endpoints {
+            index_chain(&mut grammar, head, tail);
+        }
+
+        for node_idx in pending_checks {
+            if grammar.nodes[node_idx as usize].sym != SYM_FREE {
+                grammar.check(node_idx);
+            }
+        }
+
+        // 6. Pre-warm speculative rule-replay predictors from the loaded grammar so
+        //    online fuzzing hits the FastLanes replay path from execution #1.
+        grammar.warm_predictors(&chain_endpoints);
+
+        (grammar, chain_endpoints)
+    }
+
+    /// Pre-warms `hot_rule_by_first_sym`, `doc_start_pred`, `rule_preds`, and
+    /// `term_next_preds` from already-loaded rule bodies and document/root chains
+    /// (used after RePair seeding).
+    fn warm_predictors(&mut self, chains: &[(u32, u32)]) {
+        // 1. Seed global 2-way `hot_rule_by_first_sym`:
+        //    slot[0] = longest active rule (`>= MIN_REPLAY_LEN`) starting with `fs`
+        //    slot[1] = highest-count distinct active rule starting with `fs`.
+        let mut best_count = vec![0u32; self.terminals.len()];
+        for (rid, meta) in self.rules.iter().enumerate() {
+            if !meta.is_active() || meta.count < 2 {
+                continue;
+            }
+            if !(MIN_REPLAY_LEN..=MAX_SINGLE_RULE_CACHE_LEN).contains(&meta.term_len) {
+                continue;
+            }
+            let fs = self.rule_cache[rid].first_sym;
+            if fs == NONE {
+                continue;
+            }
+            let rid_u32 = rid as u32;
+            let slot = &mut self.hot_rule_by_first_sym[fs as usize];
+            let s0 = slot[0];
+            if s0 == NONE || meta.term_len > self.rules[s0 as usize].term_len {
+                if s0 != NONE {
+                    let s0_cnt = self.rules[s0 as usize].count;
+                    if s0_cnt >= best_count[fs as usize] {
+                        slot[1] = s0;
+                        best_count[fs as usize] = s0_cnt;
+                    }
+                }
+                slot[0] = rid_u32;
+            } else if s0 != rid_u32 && meta.count >= best_count[fs as usize] {
+                slot[1] = rid_u32;
+                best_count[fs as usize] = meta.count;
+            }
+        }
+
+        // 2. Seed internal transitions from active rule bodies first so sub-rules
+        //    entered mid-trace after a mutation still have warm predictors.
+        for rid in 0..self.rules.len() {
+            let meta = self.rules[rid];
+            if !meta.is_active() {
+                continue;
+            }
+            let mut cur = self.nodes[meta.head as usize].next;
+            let mut prev_sym = SYM_RULE_HEAD;
+            while cur != meta.tail {
+                let sym = self.nodes[cur as usize].sym;
+                if is_rule_ref(sym) {
+                    let child_rid = rule_id_of(sym);
+                    let term_len = self.rules[child_rid as usize].term_len;
+                    if (MIN_REPLAY_LEN..=MAX_SINGLE_RULE_CACHE_LEN).contains(&term_len) {
+                        let fs = self.rule_cache[child_rid as usize].first_sym;
+                        if fs != NONE {
+                            if is_rule_ref(prev_sym) {
+                                Self::insert_pred(
+                                    &mut self.rule_preds[rule_id_of(prev_sym) as usize],
+                                    child_rid,
+                                    fs,
+                                );
+                            } else if prev_sym < RULE_REF_BIT {
+                                Self::insert_pred(
+                                    &mut self.term_next_preds[prev_sym as usize],
+                                    child_rid,
+                                    fs,
+                                );
+                            }
+                            let lp = &mut self.rule_preds[child_rid as usize];
+                            if lp.cands[0] == NONE {
+                                lp.cands[0] = child_rid;
+                                lp.first_syms[0] = fs;
+                            }
+                        }
+                    }
+                }
+                prev_sym = sym;
+                cur = self.nodes[cur as usize].next;
+            }
+        }
+
+        // 3. Seed top-level transitions across loaded document/root chains (higher MRU
+        //    priority than internal rule transitions). Count document-start rule
+        //    frequencies so the most common entry rules occupy the top slots of `doc_start_pred`.
+        let mut doc_start_counts: std::collections::HashMap<u32, u32, FastTermBuildHasher> =
+            std::collections::HashMap::with_hasher(FastTermBuildHasher);
+
+        for &(head, tail) in chains {
+            let mut cur = self.nodes[head as usize].next;
+            let mut prev_sym = self.nodes[head as usize].sym;
+            while cur != tail {
+                let sym = self.nodes[cur as usize].sym;
+                if is_rule_ref(sym) {
+                    let rid = rule_id_of(sym);
+                    let term_len = self.rules[rid as usize].term_len;
+                    if (MIN_REPLAY_LEN..=MAX_SINGLE_RULE_CACHE_LEN).contains(&term_len) {
+                        let fs = self.rule_cache[rid as usize].first_sym;
+                        if fs != NONE {
+                            if is_rule_ref(prev_sym) {
+                                Self::insert_pred(
+                                    &mut self.rule_preds[rule_id_of(prev_sym) as usize],
+                                    rid,
+                                    fs,
+                                );
+                            } else if prev_sym < RULE_REF_BIT {
+                                Self::insert_pred(
+                                    &mut self.term_next_preds[prev_sym as usize],
+                                    rid,
+                                    fs,
+                                );
+                            } else if prev_sym == SYM_DOC_HEAD {
+                                *doc_start_counts.entry(rid).or_insert(0) += 1;
+                            }
+                            let lp = &mut self.rule_preds[rid as usize];
+                            if lp.cands[0] == NONE {
+                                lp.cands[0] = rid;
+                                lp.first_syms[0] = fs;
+                            }
+                        }
+                    }
+                }
+                prev_sym = sym;
+                cur = self.nodes[cur as usize].next;
+            }
+        }
+
+        if !doc_start_counts.is_empty() {
+            let mut starts: Vec<(u32, u32)> = doc_start_counts.into_iter().collect();
+            // Sort ascending by (count, term_len) so inserting in order puts the
+            // most frequent (and longest on ties) entry rules in MRU slots 0..PRED_WAYS.
+            starts.sort_unstable_by_key(|&(rid, cnt)| (cnt, self.rules[rid as usize].term_len));
+            for (rid, _cnt) in starts {
+                let fs = self.rule_cache[rid as usize].first_sym;
+                if fs != NONE {
+                    Self::insert_pred(&mut self.doc_start_pred, rid, fs);
+                }
+            }
+        }
+    }
+
     /// Pushes a single terminal value `value` onto sequence ending at `tail`,
     /// using the speculative rule-replay fast path for cache hits.
     #[inline]

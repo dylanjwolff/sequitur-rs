@@ -35,6 +35,47 @@ use std::hash::Hash;
 /// or an absent link in doubly-linked lists.
 const NONE: u32 = u32::MAX;
 
+/// Sentinel barrier separating independent documents inside `RepairCoder` so
+/// no pair rule can ever cross a document boundary.
+const DOC_BOUNDARY: u32 = u32::MAX - 1;
+
+#[inline(always)]
+fn pack_pair(left: u32, right: u32) -> u64 {
+    ((left as u64) << 32) | (right as u64)
+}
+
+#[derive(Default, Clone, Copy)]
+struct FastPairBuildHasher;
+
+struct FastPairHasher(u64);
+
+impl std::hash::BuildHasher for FastPairBuildHasher {
+    type Hasher = FastPairHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastPairHasher(0)
+    }
+}
+
+impl std::hash::Hasher for FastPairHasher {
+    #[inline(always)]
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("FastPairHasher is only used for packed u64 pair keys");
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, key: u64) {
+        let x = (key ^ (key >> 33)).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        self.0 = x ^ (x >> 33);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// Links stored alongside each position in the sequence array.
 ///
 /// - For active entries (`values[pos] != NONE`): doubly-linked list pointers
@@ -339,7 +380,7 @@ struct RepairCoder {
     connectors: Vec<Connector>,
     records: Vec<Record>,
     free_records: Vec<u32>,
-    pair_map: HashMap<(u32, u32), u32>,
+    pair_map: std::collections::HashMap<u64, u32, FastPairBuildHasher>,
     pq: PriorityQueue,
     rules: Vec<(u32, u32)>,
     next_symbol: u32,
@@ -356,7 +397,7 @@ impl RepairCoder {
             connectors,
             records: Vec::new(),
             free_records: Vec::new(),
-            pair_map: HashMap::default(),
+            pair_map: std::collections::HashMap::with_hasher(FastPairBuildHasher),
             pq,
             rules: Vec::new(),
             next_symbol: first_rule_symbol,
@@ -376,6 +417,9 @@ impl RepairCoder {
         for pos in 0..(n - 1) {
             let left_sym = self.values[pos];
             let right_sym = self.values[pos + 1];
+            if left_sym == DOC_BOUNDARY || right_sym == DOC_BOUNDARY {
+                continue;
+            }
             let rec_id = self.get_or_create_record(left_sym, right_sym);
             self.append_occurrence(rec_id, pos as u32);
         }
@@ -412,11 +456,12 @@ impl RepairCoder {
 
     #[inline]
     fn get_or_create_record(&mut self, left_sym: u32, right_sym: u32) -> u32 {
-        if let Some(&rec_id) = self.pair_map.get(&(left_sym, right_sym)) {
+        let key = pack_pair(left_sym, right_sym);
+        if let Some(&rec_id) = self.pair_map.get(&key) {
             rec_id
         } else {
             let rec_id = self.alloc_record(left_sym, right_sym);
-            self.pair_map.insert((left_sym, right_sym), rec_id);
+            self.pair_map.insert(key, rec_id);
             rec_id
         }
     }
@@ -503,7 +548,8 @@ impl RepairCoder {
         };
 
         let rec = self.records[rec_id as usize];
-        self.pair_map.remove(&(rec.left_sym, rec.right_sym));
+        self.pair_map
+            .remove(&pack_pair(rec.left_sym, rec.right_sym));
         self.free_records.push(rec_id);
 
         // Guard against a single overlapping triple like `aaa` where `left == right`
@@ -605,8 +651,12 @@ impl RepairCoder {
         let left_sym = self.values[left_pos as usize];
         let right_sym = self.values[right_pos as usize];
         debug_assert!(left_sym != NONE && right_sym != NONE);
+        if left_sym == DOC_BOUNDARY || right_sym == DOC_BOUNDARY {
+            return;
+        }
 
-        let Some(&rec_id) = self.pair_map.get(&(left_sym, right_sym)) else {
+        let key = pack_pair(left_sym, right_sym);
+        let Some(&rec_id) = self.pair_map.get(&key) else {
             return;
         };
 
@@ -616,7 +666,7 @@ impl RepairCoder {
             .on_decrease_frequency(rec_id, old_freq, &mut self.records);
 
         if self.records[rec_id as usize].frequency == 0 {
-            self.pair_map.remove(&(left_sym, right_sym));
+            self.pair_map.remove(&key);
             self.free_records.push(rec_id);
         }
     }
@@ -627,6 +677,9 @@ impl RepairCoder {
         let left_sym = self.values[left_pos as usize];
         let right_sym = self.values[right_pos as usize];
         debug_assert!(left_sym != NONE && right_sym != NONE);
+        if left_sym == DOC_BOUNDARY || right_sym == DOC_BOUNDARY {
+            return;
+        }
 
         let rec_id = self.get_or_create_record(left_sym, right_sym);
         let old_freq = self.records[rec_id as usize].frequency;
@@ -709,7 +762,7 @@ impl<T: Hash + Eq + Clone> Repair<T> {
             index
         } else {
             let index = self.values_dedup.len() as u32;
-            assert!(index < NONE, "Too many distinct terminal symbols");
+            assert!(index < DOC_BOUNDARY, "Too many distinct terminal symbols");
             self.values_dedup.push(value.clone());
             self.value_to_index.insert(value, index);
             index
@@ -742,12 +795,48 @@ impl<T: Hash + Eq + Clone> Repair<T> {
     ///
     /// Panics if [`compress`](Self::compress) has already been called.
     pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        assert!(
+            !self.compressed,
+            "Cannot add values after compression has been performed"
+        );
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
         self.sequence.reserve(lower);
         for value in iter {
-            self.push(value);
+            assert!(
+                self.sequence.len() < (DOC_BOUNDARY as usize),
+                "Sequence length exceeds u32 capacity"
+            );
+            let index = self.get_or_create_value_index(value);
+            self.sequence.push(index);
+            self.length += 1;
         }
+    }
+
+    /// Extends the input sequence from a contiguous slice before compression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`compress`](Self::compress) has already been called.
+    pub fn extend_from_slice(&mut self, slice: &[T]) {
+        assert!(
+            !self.compressed,
+            "Cannot add values after compression has been performed"
+        );
+        assert!(
+            self.sequence.len().saturating_add(slice.len()) <= (DOC_BOUNDARY as usize),
+            "Sequence length exceeds u32 capacity"
+        );
+        self.sequence.reserve(slice.len());
+        for value in slice {
+            let index = if let Some(&idx) = self.value_to_index.get(value) {
+                idx
+            } else {
+                self.get_or_create_value_index(value.clone())
+            };
+            self.sequence.push(index);
+        }
+        self.length += slice.len();
     }
 
     /// Performs O(n) RePair compression on the buffered sequence.
@@ -864,6 +953,393 @@ impl RepairStats {
         }
     }
 }
+
+/// Owned raw components extracted from [`RepairDocuments`].
+pub(crate) struct RepairDocumentsParts<T, DocId> {
+    pub terminals: Vec<T>,
+    pub rules: Vec<(u32, u32)>,
+    pub docs: Vec<(DocId, Vec<u32>, usize)>,
+}
+
+/// Multi-document offline RePair grammar compressor.
+///
+/// Compresses a collection of independent documents (such as traces from an
+/// initial fuzzing corpus) into a shared straight-line program using O(n)
+/// Larsson & Moffat RePair, inserting internal boundary barriers so no rule
+/// ever crosses document boundaries.
+///
+/// The resulting grammar can be serialized or converted directly into a live
+/// [`SequiturDocuments`](crate::SequiturDocuments) via
+/// [`SequiturDocuments::from_repair_documents`](crate::SequiturDocuments::from_repair_documents)
+/// for online continuation during fuzzing.
+pub struct RepairDocuments<T, DocId> {
+    pub(crate) docs: Vec<(DocId, Vec<u32>, usize)>,
+    doc_index: HashMap<DocId, usize>,
+    pub(crate) rules: Vec<(u32, u32)>,
+    pub(crate) values_dedup: Vec<T>,
+    value_to_index: HashMap<T, u32>,
+    total_length: usize,
+    compressed: bool,
+}
+
+impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> RepairDocuments<T, DocId> {
+    /// Creates a new empty `RepairDocuments` instance.
+    pub fn new() -> Self {
+        Self {
+            docs: Vec::new(),
+            doc_index: HashMap::default(),
+            rules: Vec::new(),
+            values_dedup: Vec::new(),
+            value_to_index: HashMap::default(),
+            total_length: 0,
+            compressed: false,
+        }
+    }
+
+    /// Reconstructs a pre-compressed `RepairDocuments` from its validated raw parts
+    /// (for example, loaded from disk).
+    pub fn from_parts(
+        terminals: Vec<T>,
+        rules: Vec<(u32, u32)>,
+        documents: Vec<(DocId, Vec<u32>, usize)>,
+    ) -> Result<Self, &'static str> {
+        let num_terms = terminals.len();
+        if num_terms >= DOC_BOUNDARY as usize {
+            return Err("too many terminal symbols");
+        }
+        let total_syms = num_terms
+            .checked_add(rules.len())
+            .ok_or("symbol count overflow")?;
+        if total_syms >= DOC_BOUNDARY as usize {
+            return Err("symbol namespace overflow");
+        }
+
+        // Validate acyclicity: rule `i` (symbol `num_terms + i`) may only reference `< num_terms + i`.
+        for (i, &(l, r)) in rules.iter().enumerate() {
+            let max_allowed = (num_terms + i) as u32;
+            if l >= max_allowed || r >= max_allowed {
+                return Err("rule contains out-of-range or cyclic symbol reference");
+            }
+        }
+
+        let mut doc_index = HashMap::default();
+        doc_index.reserve(documents.len());
+        let mut total_length = 0usize;
+        for (idx, (doc_id, seq, orig_len)) in documents.iter().enumerate() {
+            if doc_index.insert(doc_id.clone(), idx).is_some() {
+                return Err("duplicate document ID");
+            }
+            for &sym in seq {
+                if (sym as usize) >= total_syms {
+                    return Err("document contains out-of-range symbol reference");
+                }
+            }
+            total_length = total_length
+                .checked_add(*orig_len)
+                .ok_or("total document length overflow")?;
+        }
+
+        Ok(Self {
+            docs: documents,
+            doc_index,
+            rules,
+            values_dedup: terminals,
+            value_to_index: HashMap::default(),
+            total_length,
+            compressed: true,
+        })
+    }
+
+    #[inline]
+    fn get_or_create_doc(&mut self, doc_id: DocId) -> usize {
+        if let Some(&idx) = self.doc_index.get(&doc_id) {
+            idx
+        } else {
+            let idx = self.docs.len();
+            self.docs.push((doc_id.clone(), Vec::new(), 0));
+            self.doc_index.insert(doc_id, idx);
+            idx
+        }
+    }
+
+    #[inline]
+    fn get_or_create_value_index(&mut self, value: T) -> u32 {
+        if let Some(&index) = self.value_to_index.get(&value) {
+            index
+        } else {
+            let index = self.values_dedup.len() as u32;
+            assert!(index < DOC_BOUNDARY, "Too many distinct terminal symbols");
+            self.values_dedup.push(value.clone());
+            self.value_to_index.insert(value, index);
+            index
+        }
+    }
+
+    /// Appends a single symbol to `doc_id` before compression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`compress`](Self::compress) has already been called.
+    pub fn push_to_document(&mut self, doc_id: DocId, value: T) {
+        assert!(
+            !self.compressed,
+            "Cannot add values after compression has been performed"
+        );
+        let doc_idx = self.get_or_create_doc(doc_id);
+        let sym = self.get_or_create_value_index(value);
+        self.docs[doc_idx].1.push(sym);
+        self.docs[doc_idx].2 += 1;
+        self.total_length += 1;
+    }
+
+    /// Extends `doc_id` with an iterator of values before compression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`compress`](Self::compress) has already been called.
+    pub fn extend_document<I: IntoIterator<Item = T>>(&mut self, doc_id: DocId, iter: I) {
+        assert!(
+            !self.compressed,
+            "Cannot add values after compression has been performed"
+        );
+        let doc_idx = self.get_or_create_doc(doc_id);
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.docs[doc_idx].1.reserve(lower);
+        let mut added = 0usize;
+        for value in iter {
+            let sym = self.get_or_create_value_index(value);
+            self.docs[doc_idx].1.push(sym);
+            added += 1;
+        }
+        self.docs[doc_idx].2 += added;
+        self.total_length += added;
+    }
+
+    /// Extends `doc_id` from a contiguous slice before compression.
+    ///
+    /// # Panics
+    ///
+    /// Panics if [`compress`](Self::compress) has already been called.
+    pub fn extend_document_from_slice(&mut self, doc_id: DocId, slice: &[T]) {
+        assert!(
+            !self.compressed,
+            "Cannot add values after compression has been performed"
+        );
+        let doc_idx = self.get_or_create_doc(doc_id);
+        self.docs[doc_idx].1.reserve(slice.len());
+        for value in slice {
+            let sym = if let Some(&idx) = self.value_to_index.get(value) {
+                idx
+            } else {
+                self.get_or_create_value_index(value.clone())
+            };
+            self.docs[doc_idx].1.push(sym);
+        }
+        self.docs[doc_idx].2 += slice.len();
+        self.total_length += slice.len();
+    }
+
+    /// Runs O(n) multi-document RePair compression across all buffered documents.
+    ///
+    /// Calling `compress()` more than once is a no-op (idempotent).
+    pub fn compress(&mut self) {
+        if self.compressed {
+            return;
+        }
+
+        if self.total_length >= 2 && !self.docs.is_empty() {
+            let total_with_barriers = self.total_length + self.docs.len();
+            assert!(
+                total_with_barriers < (DOC_BOUNDARY as usize),
+                "Combined corpus length exceeds u32 capacity"
+            );
+
+            let mut flat = Vec::with_capacity(total_with_barriers);
+            for (_, seq, _) in &self.docs {
+                flat.extend_from_slice(seq);
+                flat.push(DOC_BOUNDARY);
+            }
+
+            let first_rule_symbol = self.first_rule_symbol();
+            let coder = RepairCoder::new(flat, first_rule_symbol);
+            let (compressed_flat, rules) = coder.run();
+
+            let mut doc_idx = 0usize;
+            for (_, seq, _) in &mut self.docs {
+                seq.clear();
+            }
+            for sym in compressed_flat {
+                if sym == DOC_BOUNDARY {
+                    doc_idx += 1;
+                } else {
+                    self.docs[doc_idx].1.push(sym);
+                }
+            }
+            debug_assert_eq!(doc_idx, self.docs.len());
+            self.rules = rules;
+        }
+
+        self.value_to_index.clear();
+        self.value_to_index.shrink_to_fit();
+        self.compressed = true;
+    }
+
+    /// Returns an iterator reconstructing the original sequence for `doc_id`.
+    pub fn iter_document(&self, doc_id: &DocId) -> Option<RepairDocumentIter<'_, T>> {
+        let &idx = self.doc_index.get(doc_id)?;
+        let (_, ref seq, orig_len) = self.docs[idx];
+        Some(RepairDocumentIter {
+            sequence: seq,
+            rules: &self.rules,
+            values_dedup: &self.values_dedup,
+            first_rule_symbol: self.first_rule_symbol(),
+            seq_idx: 0,
+            stack: Vec::new(),
+            remaining: orig_len,
+        })
+    }
+}
+
+impl<T, DocId> RepairDocuments<T, DocId> {
+    /// Returns the total original input length across all documents.
+    pub fn total_len(&self) -> usize {
+        self.total_length
+    }
+
+    /// Returns the number of documents.
+    pub fn num_documents(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Returns `true` if [`compress`](Self::compress) has been executed.
+    pub fn is_compressed(&self) -> bool {
+        self.compressed
+    }
+
+    /// Returns the first non-terminal (rule) symbol ID.
+    #[inline]
+    pub fn first_rule_symbol(&self) -> u32 {
+        self.values_dedup.len() as u32
+    }
+
+    /// Returns the deduplicated terminal alphabet.
+    pub fn terminals(&self) -> &[T] {
+        &self.values_dedup
+    }
+
+    /// Returns the shared pair production rules `(left_sym, right_sym)`.
+    pub fn rules(&self) -> &[(u32, u32)] {
+        &self.rules
+    }
+
+    /// Returns all `(doc_id, compressed_sequence, original_len)` document entries.
+    pub fn documents(&self) -> &[(DocId, Vec<u32>, usize)] {
+        &self.docs
+    }
+
+    /// Consumes `self` into its raw terminals, pair rules, and document sequences.
+    pub(crate) fn into_parts(self) -> RepairDocumentsParts<T, DocId> {
+        RepairDocumentsParts {
+            terminals: self.values_dedup,
+            rules: self.rules,
+            docs: self.docs,
+        }
+    }
+
+    /// Returns overall compression statistics across all documents and shared rules.
+    pub fn stats(&self) -> RepairDocumentsStats {
+        let doc_syms: usize = self.docs.iter().map(|(_, s, _)| s.len()).sum();
+        let total_grammar_symbols = doc_syms + self.rules.len() * 2;
+        RepairDocumentsStats {
+            total_input_length: self.total_length,
+            total_grammar_symbols,
+            num_rules: self.rules.len(),
+            num_documents: self.docs.len(),
+            compressed: self.compressed,
+        }
+    }
+}
+
+impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> Default for RepairDocuments<T, DocId> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Statistics for multi-document [`RepairDocuments`] compression.
+#[derive(Debug, Clone, Copy)]
+pub struct RepairDocumentsStats {
+    /// Total original symbols across all documents.
+    pub total_input_length: usize,
+    /// Total grammar symbols (all document sequences + 2 symbols per pair rule).
+    pub total_grammar_symbols: usize,
+    /// Number of shared pair rules.
+    pub num_rules: usize,
+    /// Number of documents.
+    pub num_documents: usize,
+    /// Whether compression has been performed.
+    pub compressed: bool,
+}
+
+impl RepairDocumentsStats {
+    /// Returns the compression ratio as a percentage (`total_grammar_symbols / total_input_length * 100`).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.total_input_length == 0 {
+            0.0
+        } else {
+            (self.total_grammar_symbols as f64 / self.total_input_length as f64) * 100.0
+        }
+    }
+}
+
+/// Iterator reconstructing a single document from [`RepairDocuments`].
+pub struct RepairDocumentIter<'a, T> {
+    sequence: &'a [u32],
+    rules: &'a [(u32, u32)],
+    values_dedup: &'a [T],
+    first_rule_symbol: u32,
+    seq_idx: usize,
+    stack: Vec<u32>,
+    remaining: usize,
+}
+
+impl<'a, T> Iterator for RepairDocumentIter<'a, T> {
+    type Item = &'a T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut sym = match self.stack.pop() {
+            Some(s) => s,
+            None => {
+                if self.seq_idx >= self.sequence.len() {
+                    return None;
+                }
+                let s = self.sequence[self.seq_idx];
+                self.seq_idx += 1;
+                s
+            }
+        };
+
+        while sym >= self.first_rule_symbol {
+            let rule_idx = (sym - self.first_rule_symbol) as usize;
+            let (left, right) = self.rules[rule_idx];
+            self.stack.push(right);
+            sym = left;
+        }
+
+        self.remaining -= 1;
+        Some(&self.values_dedup[sym as usize])
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<T> ExactSizeIterator for RepairDocumentIter<'_, T> {}
+impl<T> std::iter::FusedIterator for RepairDocumentIter<'_, T> {}
 
 #[cfg(test)]
 mod tests {
