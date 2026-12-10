@@ -116,53 +116,131 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocumentsRle<T, Doc
         }
     }
 
-    /// Extends the document with multiple values.
+    /// Appends a single non-run-extending value directly to `tail_key`, returning
+    /// the number of values added (always 1).
+    #[inline]
+    fn push_one_to_tail(&mut self, tail_key: DefaultKey, value: T) {
+        let prev_key = self.grammar.symbols[tail_key].prev;
+
+        if let Some(prev) = prev_key {
+            if let Symbol::Value(ref prev_val) = self.grammar.symbols[prev].symbol {
+                if prev_val == &value {
+                    self.grammar.symbols[prev].run += 1;
+                    return;
+                }
+            }
+        }
+
+        let new_key = self
+            .grammar
+            .symbols
+            .insert(RleSymbolNode::new(Symbol::Value(value)));
+
+        self.grammar.symbols[new_key].next = Some(tail_key);
+        self.grammar.symbols[new_key].prev = prev_key;
+        self.grammar.symbols[tail_key].prev = Some(new_key);
+
+        if let Some(prev) = prev_key {
+            self.grammar.symbols[prev].next = Some(new_key);
+        }
+
+        if let Some(prev) = prev_key {
+            if !matches!(self.grammar.symbols[prev].symbol, Symbol::DocHead { .. }) {
+                self.grammar.link_made(prev);
+            }
+        }
+    }
+
+    /// Appends a contiguous run of `count` identical copies of `value` to `tail_key`
+    /// with exact equivalence to pushing `value` `count` times.
+    #[inline]
+    fn push_run_to_tail(&mut self, tail_key: DefaultKey, value: T, mut count: usize) {
+        while count > 0 {
+            let prev_key = self.grammar.symbols[tail_key].prev;
+            if let Some(prev) = prev_key {
+                if let Symbol::Value(ref prev_val) = self.grammar.symbols[prev].symbol {
+                    if prev_val == &value {
+                        let avail = (u32::MAX - self.grammar.symbols[prev].run) as usize;
+                        let add = count.min(avail);
+                        if add > 0 {
+                            self.grammar.symbols[prev].run += add as u32;
+                            count -= add;
+                            if count == 0 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if count == 1 {
+                self.push_one_to_tail(tail_key, value);
+                return;
+            }
+            self.push_one_to_tail(tail_key, value.clone());
+            count -= 1;
+        }
+    }
+
+    #[inline]
+    fn extend_tail_from_slice(&mut self, tail_key: DefaultKey, slice: &[T]) {
+        let mut pos = 0;
+        let len = slice.len();
+        while pos < len {
+            let val = &slice[pos];
+            let run = 1 + crate::fastlanes::count_run_prefix(&slice[pos + 1..], val);
+            self.push_run_to_tail(tail_key, val.clone(), run);
+            pos += run;
+        }
+    }
+
+    /// Extends the document from a contiguous slice using FastLanes-style
+    /// auto-vectorized run-length scanning (`count_run_prefix`).
+    pub fn extend_document_from_slice(&mut self, doc_id: DocId, slice: &[T]) {
+        if !self.documents.contains_key(&doc_id) {
+            self.create_document(doc_id.clone());
+        }
+        let tail_key = self.documents.get(&doc_id).unwrap().tail;
+        self.extend_tail_from_slice(tail_key, slice);
+        self.documents.get_mut(&doc_id).unwrap().length += slice.len();
+    }
+
+    /// Extends the document with multiple values using L1-resident vector staging
+    /// and auto-vectorized run-length collapsing.
     pub fn extend_document<I: IntoIterator<Item = T>>(&mut self, doc_id: DocId, iter: I) {
         if !self.documents.contains_key(&doc_id) {
             self.create_document(doc_id.clone());
         }
 
-        let (tail_key, mut length) = {
-            let info = self.documents.get(&doc_id).unwrap();
-            (info.tail, info.length)
-        };
+        let tail_key = self.documents.get(&doc_id).unwrap().tail;
+        let mut iter = iter.into_iter();
+        let chunk_cap = crate::fastlanes::vector_chunk_len::<T>();
+        let mut buf = std::mem::take(&mut self.grammar.stage_buf);
+        let (lower, upper) = iter.size_hint();
+        let initial_cap = upper.unwrap_or(lower).min(chunk_cap);
+        if buf.capacity() < initial_cap {
+            buf.reserve(initial_cap - buf.capacity());
+        }
 
-        for value in iter {
-            let prev_key = self.grammar.symbols[tail_key].prev;
-
-            if let Some(prev) = prev_key {
-                if let Symbol::Value(ref prev_val) = self.grammar.symbols[prev].symbol {
-                    if prev_val == &value {
-                        self.grammar.symbols[prev].run += 1;
-                        length += 1;
-                        continue;
-                    }
-                }
+        let mut added = 0usize;
+        loop {
+            buf.clear();
+            buf.extend(iter.by_ref().take(chunk_cap));
+            if buf.is_empty() {
+                break;
             }
-
-            let new_key = self
-                .grammar
-                .symbols
-                .insert(RleSymbolNode::new(Symbol::Value(value)));
-
-            self.grammar.symbols[new_key].next = Some(tail_key);
-            self.grammar.symbols[new_key].prev = prev_key;
-            self.grammar.symbols[tail_key].prev = Some(new_key);
-
-            if let Some(prev) = prev_key {
-                self.grammar.symbols[prev].next = Some(new_key);
+            added += buf.len();
+            self.extend_tail_from_slice(tail_key, &buf);
+            if buf.len() < chunk_cap {
+                break;
             }
-
-            length += 1;
-
-            if let Some(prev) = prev_key {
-                if !matches!(self.grammar.symbols[prev].symbol, Symbol::DocHead { .. }) {
-                    self.grammar.link_made(prev);
-                }
+            if buf.capacity() < chunk_cap {
+                buf.reserve(chunk_cap - buf.capacity());
             }
         }
 
-        self.documents.get_mut(&doc_id).unwrap().length = length;
+        buf.clear();
+        self.grammar.stage_buf = buf;
+        self.documents.get_mut(&doc_id).unwrap().length += added;
     }
 
     /// Returns the number of values in a document (counting run lengths).

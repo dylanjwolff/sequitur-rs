@@ -249,13 +249,13 @@ const PRED_WAYS: usize = 8;
 /// Compact 12-byte per-rule expansion cache slice metadata (kept separate from `RulePred`
 /// so hot rule lookups stay tightly packed in L2 cache).
 #[derive(Debug, Clone, Copy)]
-struct RuleCacheEntry {
+pub(crate) struct RuleCacheEntry {
     /// Start index in `Grammar::cache_terms` (`NONE` if uncached).
-    cache_start: u32,
+    pub cache_start: u32,
     /// Number of terminals cached (`0` if uncached).
-    cache_len: u32,
+    pub cache_len: u32,
     /// Interned terminal ID of the first terminal in this rule (`NONE` when inactive).
-    first_sym: u32,
+    pub first_sym: u32,
 }
 
 impl RuleCacheEntry {
@@ -384,7 +384,7 @@ pub(crate) struct Grammar<T> {
 
     // -- Speculative Rule-Replay Cache (Part b) --
     /// Compact 12-byte per-rule cache slice metadata, indexed by `rule_id`.
-    rule_cache: Vec<RuleCacheEntry>,
+    pub(crate) rule_cache: Vec<RuleCacheEntry>,
 
     /// 64-byte single-cache-line per-rule transition predictors, indexed by `rule_id`.
     rule_preds: Vec<RulePred>,
@@ -416,6 +416,11 @@ pub(crate) struct Grammar<T> {
 
     /// Reusable stack for iterative rule materialization into `cache_terms`.
     expand_stack: Vec<u32>,
+
+    /// Reusable L1-resident staging vector (up to 1024 elements, FastLanes vectorized
+    /// execution style) used by `extend_values` to feed contiguous slices into the
+    /// auto-vectorized rule matcher.
+    stage_buf: Vec<T>,
 }
 
 impl<T> Grammar<T> {
@@ -443,6 +448,7 @@ impl<T> Grammar<T> {
             cursor: ReplayCursor::IDLE,
             prefix_buf: Vec::new(),
             expand_stack: Vec::new(),
+            stage_buf: Vec::new(),
         }
     }
 
@@ -471,6 +477,67 @@ impl<T> Grammar<T> {
             &self.cache_terms[start..end]
         } else {
             &[]
+        }
+    }
+
+    /// Bulk-decompresses a sequence starting at `start` (followed by `pending`)
+    /// into `out`, copying materialized hot-rule slices via `extend_from_slice`.
+    pub fn decode_chain_into(&self, start: u32, pending: &[T], out: &mut Vec<T>)
+    where
+        T: Clone,
+    {
+        const INLINE_CAP: usize = 32;
+        let mut inline_stack = [0u32; INLINE_CAP];
+        let mut inline_len = 0usize;
+        let mut overflow_stack: Vec<u32> = Vec::new();
+
+        let nodes = &self.nodes;
+        let rules = &self.rules;
+        let rule_cache = &self.rule_cache;
+        let cache_terms = &self.cache_terms;
+        let terminals = &self.terminals;
+        let mut idx = start;
+
+        while idx != NONE {
+            let node = nodes[idx as usize];
+            let sym = node.sym;
+            if sym < RULE_REF_BIT {
+                out.push(terminals[sym as usize].clone());
+                idx = node.next;
+            } else if !is_sentinel(sym) {
+                let rid = rule_id_of(sym) as usize;
+                let entry = rule_cache[rid];
+                if entry.cache_len != 0 {
+                    let cs = entry.cache_start as usize;
+                    let ce = cs + entry.cache_len as usize;
+                    out.extend_from_slice(&cache_terms[cs..ce]);
+                    idx = node.next;
+                } else {
+                    if inline_len < INLINE_CAP {
+                        inline_stack[inline_len] = node.next;
+                        inline_len += 1;
+                    } else {
+                        overflow_stack.push(node.next);
+                    }
+                    let head = rules[rid].head;
+                    idx = nodes[head as usize].next;
+                }
+            } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
+                if let Some(resume) = overflow_stack.pop() {
+                    idx = resume;
+                } else if inline_len > 0 {
+                    inline_len -= 1;
+                    idx = inline_stack[inline_len];
+                } else {
+                    break;
+                }
+            } else {
+                idx = node.next;
+            }
+        }
+
+        if !pending.is_empty() {
+            out.extend_from_slice(pending);
         }
     }
 
@@ -590,8 +657,10 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
         self.push_value_idle(tail, value);
     }
 
-    /// Appends all values from `iter` onto `tail` using a register-hoisted
-    /// speculative rule-replay inner loop, then flushes any partial replay match.
+    /// Appends all values from `iter` onto `tail` by staging chunks into an
+    /// L1-resident vector buffer (up to 1024 elements, FastLanes vectorized
+    /// execution style) and feeding each contiguous chunk into the
+    /// auto-vectorized slice matcher, then flushes any partial replay match.
     ///
     /// Produces the exact same grammar state as calling [`push_value`](Self::push_value)
     /// for each element followed by [`flush_replay`](Self::flush_replay).
@@ -600,56 +669,39 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
             self.flush_replay();
         }
         let mut iter = iter.into_iter();
-        let mut added = 0usize;
-
-        loop {
-            if self.cursor.offset != 0 {
-                let start = self.cursor.cache_start as usize;
-                let len = self.cursor.cache_len as usize;
-                let slice = &self.cache_terms[start..start + len];
-                let mut off = self.cursor.offset as usize;
-                let mut matched_full = false;
-                let mut mismatch_val = None;
-
-                for val in iter.by_ref() {
-                    added += 1;
-                    if slice[off] == val {
-                        off += 1;
-                        if off == len {
-                            matched_full = true;
-                            break;
-                        }
-                    } else {
-                        mismatch_val = Some(val);
-                        break;
-                    }
-                }
-
-                if matched_full {
-                    self.finish_replay_match(tail);
-                    continue;
-                }
-                self.cursor.offset = off as u32;
-                if let Some(val) = mismatch_val {
-                    self.abort_replay_and_push(tail, val);
-                    continue;
-                }
-                break;
-            }
-
-            let Some(val) = iter.next() else {
-                break;
-            };
-            added += 1;
-            self.push_value_idle(tail, val);
+        let chunk_cap = crate::fastlanes::vector_chunk_len::<T>();
+        let mut buf = std::mem::take(&mut self.stage_buf);
+        let (lower, upper) = iter.size_hint();
+        let initial_cap = upper.unwrap_or(lower).min(chunk_cap);
+        if buf.capacity() < initial_cap {
+            buf.reserve(initial_cap - buf.capacity());
         }
 
+        let mut added = 0usize;
+        loop {
+            buf.clear();
+            buf.extend(iter.by_ref().take(chunk_cap));
+            if buf.is_empty() {
+                break;
+            }
+            added += buf.len();
+            self.extend_slice_inner(tail, &buf);
+            if buf.len() < chunk_cap {
+                break;
+            }
+            if buf.capacity() < chunk_cap {
+                buf.reserve(chunk_cap - buf.capacity());
+            }
+        }
+
+        buf.clear();
+        self.stage_buf = buf;
         self.flush_replay();
         added
     }
 
-    /// Appends all elements of `input` onto `tail` using SIMD/memcmp-accelerated
-    /// full-rule slice matching, then flushes any partial replay match.
+    /// Appends all elements of `input` onto `tail` using FastLanes-style
+    /// auto-vectorized full-rule slice matching, then flushes any partial replay match.
     ///
     /// Produces the exact same grammar state as calling [`push_value`](Self::push_value)
     /// for each element followed by [`flush_replay`](Self::flush_replay).
@@ -657,6 +709,13 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
         if self.cursor.offset != 0 && self.cursor.tail != tail {
             self.flush_replay();
         }
+        self.extend_slice_inner(tail, input);
+        self.flush_replay();
+    }
+
+    /// Core vectorized slice ingestion loop (does not flush an in-flight replay
+    /// match at the end of `input`, allowing seamless matching across staged chunks).
+    fn extend_slice_inner(&mut self, tail: u32, input: &[T]) {
         let mut pos = 0usize;
         let total = input.len();
 
@@ -672,27 +731,7 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
                 let expected = &self.cache_terms[start + off..start + off + cmp_len];
                 let actual = &input[pos..pos + cmp_len];
 
-                // For long rules whose endpoints match, `actual == expected` lowers to
-                // AVX2 `memcmp` (32 bytes/cycle). For short rules or likely partial matches,
-                // a single-pass inline loop avoids `memcmp` call overhead and double scanning.
-                if cmp_len >= 64
-                    && actual[0] == expected[0]
-                    && actual[cmp_len - 1] == expected[cmp_len - 1]
-                    && actual == expected
-                {
-                    pos += cmp_len;
-                    if cmp_len == rem_rule {
-                        self.finish_replay_match(tail);
-                    } else {
-                        self.cursor.offset = (off + cmp_len) as u32;
-                    }
-                    continue;
-                }
-
-                let mut matched = 0usize;
-                while matched < cmp_len && actual[matched] == expected[matched] {
-                    matched += 1;
-                }
+                let matched = crate::fastlanes::first_mismatch(actual, expected);
                 pos += matched;
                 if matched == cmp_len {
                     if cmp_len == rem_rule {
@@ -709,12 +748,152 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
                 continue;
             }
 
+            if self.try_start_replay_from_slice(tail, input, &mut pos) {
+                continue;
+            }
+
             let val = input[pos].clone();
             pos += 1;
-            self.push_value_idle(tail, val);
+            let sym = self.intern(val);
+            if self.try_start_fallback_from_slice(tail, sym, input, &mut pos) {
+                continue;
+            }
+            self.append_symbol(tail, sym);
+            self.learn_from_tail(tail);
         }
+    }
 
-        self.flush_replay();
+    /// Returns a shared reference to the 64-byte transition predictor for `prev_sym`, if any.
+    #[inline(always)]
+    fn pred_for(&self, prev_sym: u32) -> Option<&RulePred> {
+        if is_rule_ref(prev_sym) {
+            Some(&self.rule_preds[rule_id_of(prev_sym) as usize])
+        } else if prev_sym < RULE_REF_BIT {
+            Some(&self.term_next_preds[prev_sym as usize])
+        } else if prev_sym == SYM_DOC_HEAD {
+            Some(&self.doc_start_pred)
+        } else {
+            None
+        }
+    }
+
+    /// Tries to enter speculative rule-replay directly from `input[*pos..]` without
+    /// cloning `input[*pos]`. When `pos + 1 < input.len()`, pre-verifies `input[*pos + 1]`
+    /// before committing to a candidate rule so 1-symbol false starts never enter the
+    /// cold abort path.
+    #[inline]
+    fn try_start_replay_from_slice(&mut self, tail: u32, input: &[T], pos: &mut usize) -> bool {
+        let p = *pos;
+        let prev = self.nodes[tail as usize].prev;
+        let prev_sym = self.nodes[prev as usize].sym;
+
+        let Some(pred_ref) = self.pred_for(prev_sym) else {
+            return false;
+        };
+        if pred_ref.cands[0] == NONE {
+            return false;
+        }
+        let pred = *pred_ref;
+
+        let has_next = p + 1 < input.len();
+        let cur_val = &input[p];
+        for i in 0..PRED_WAYS {
+            let cand = pred.cands[i];
+            if cand == NONE {
+                break;
+            }
+            let fs = pred.first_syms[i];
+            if self.terminals[fs as usize] == *cur_val {
+                let mut meta = self.rule_cache[cand as usize];
+                if meta.first_sym == fs {
+                    if meta.cache_len == 0 {
+                        if !self.materialize_rule(cand) {
+                            continue;
+                        }
+                        meta = self.rule_cache[cand as usize];
+                    }
+                    if has_next {
+                        if self.cache_terms[meta.cache_start as usize + 1] != input[p + 1] {
+                            continue;
+                        }
+                        self.cursor = ReplayCursor {
+                            tail,
+                            rule_id: cand,
+                            cache_start: meta.cache_start,
+                            cache_len: meta.cache_len,
+                            offset: 2,
+                        };
+                        *pos = p + 2;
+                        return true;
+                    }
+                    self.cursor = ReplayCursor {
+                        tail,
+                        rule_id: cand,
+                        cache_start: meta.cache_start,
+                        cache_len: meta.cache_len,
+                        offset: 1,
+                    };
+                    *pos = p + 1;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Checks the global 2-way hot-rule re-entry table for `sym`, using 2-symbol
+    /// lookahead when available to reject false starts immediately.
+    #[inline]
+    fn try_start_fallback_from_slice(
+        &mut self,
+        tail: u32,
+        sym: u32,
+        input: &[T],
+        pos: &mut usize,
+    ) -> bool {
+        let fallbacks = self.hot_rule_by_first_sym[sym as usize];
+        if fallbacks[0] == NONE {
+            return false;
+        }
+        let next_pos = *pos;
+        let has_next = next_pos < input.len();
+        for fallback in fallbacks {
+            if fallback == NONE {
+                break;
+            }
+            let mut meta = self.rule_cache[fallback as usize];
+            if meta.first_sym == sym {
+                if meta.cache_len == 0 {
+                    if !self.materialize_rule(fallback) {
+                        continue;
+                    }
+                    meta = self.rule_cache[fallback as usize];
+                }
+                if has_next {
+                    if self.cache_terms[meta.cache_start as usize + 1] != input[next_pos] {
+                        continue;
+                    }
+                    self.cursor = ReplayCursor {
+                        tail,
+                        rule_id: fallback,
+                        cache_start: meta.cache_start,
+                        cache_len: meta.cache_len,
+                        offset: 2,
+                    };
+                    *pos = next_pos + 1;
+                    return true;
+                }
+                self.cursor = ReplayCursor {
+                    tail,
+                    rule_id: fallback,
+                    cache_start: meta.cache_start,
+                    cache_len: meta.cache_len,
+                    offset: 1,
+                };
+                return true;
+            }
+        }
+        false
     }
 
     /// Handles a push when the speculative replay cursor is idle (`offset == 0`).
@@ -723,48 +902,41 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
         let prev = self.nodes[tail as usize].prev;
         let prev_sym = self.nodes[prev as usize].sym;
 
-        let pred = if is_rule_ref(prev_sym) {
-            self.rule_preds[rule_id_of(prev_sym) as usize]
-        } else if prev_sym < RULE_REF_BIT {
-            self.term_next_preds[prev_sym as usize]
-        } else if prev_sym == SYM_DOC_HEAD {
-            self.doc_start_pred
-        } else {
-            RulePred::EMPTY
-        };
-
-        // Try multi-way predicted candidate rules with zero `intern()` or `digram_index` cost!
-        // `pred` fits in a single 64-byte cache line with inline `first_syms`, so non-matching
-        // candidates are rejected against L1-resident `terminals` without touching `rule_cache`.
-        for i in 0..PRED_WAYS {
-            let cand = pred.cands[i];
-            if cand == NONE {
-                break;
-            }
-            let fs = pred.first_syms[i];
-            if self.terminals[fs as usize] == value {
-                let meta = self.rule_cache[cand as usize];
-                if meta.first_sym == fs {
-                    if meta.cache_len != 0 {
-                        self.cursor = ReplayCursor {
-                            tail,
-                            rule_id: cand,
-                            cache_start: meta.cache_start,
-                            cache_len: meta.cache_len,
-                            offset: 1,
-                        };
-                        return;
+        // Zero-copy 4-byte fast check before loading the 64-byte `RulePred`.
+        if let Some(pred_ref) = self.pred_for(prev_sym) {
+            if pred_ref.cands[0] != NONE {
+                let pred = *pred_ref;
+                for i in 0..PRED_WAYS {
+                    let cand = pred.cands[i];
+                    if cand == NONE {
+                        break;
                     }
-                    if self.materialize_rule(cand) {
+                    let fs = pred.first_syms[i];
+                    if self.terminals[fs as usize] == value {
                         let meta = self.rule_cache[cand as usize];
-                        self.cursor = ReplayCursor {
-                            tail,
-                            rule_id: cand,
-                            cache_start: meta.cache_start,
-                            cache_len: meta.cache_len,
-                            offset: 1,
-                        };
-                        return;
+                        if meta.first_sym == fs {
+                            if meta.cache_len != 0 {
+                                self.cursor = ReplayCursor {
+                                    tail,
+                                    rule_id: cand,
+                                    cache_start: meta.cache_start,
+                                    cache_len: meta.cache_len,
+                                    offset: 1,
+                                };
+                                return;
+                            }
+                            if self.materialize_rule(cand) {
+                                let meta = self.rule_cache[cand as usize];
+                                self.cursor = ReplayCursor {
+                                    tail,
+                                    rule_id: cand,
+                                    cache_start: meta.cache_start,
+                                    cache_len: meta.cache_len,
+                                    offset: 1,
+                                };
+                                return;
+                            }
+                        }
                     }
                 }
             }
@@ -831,53 +1003,52 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
         // Gather context candidates (grammar is unmodified since entering `active_rule`).
         let prev = self.nodes[tail as usize].prev;
         let prev_sym = self.nodes[prev as usize].sym;
-        let pred = if is_rule_ref(prev_sym) {
-            self.rule_preds[rule_id_of(prev_sym) as usize]
-        } else if prev_sym < RULE_REF_BIT {
-            self.term_next_preds[prev_sym as usize]
-        } else if prev_sym == SYM_DOC_HEAD {
-            self.doc_start_pred
-        } else {
-            RulePred::EMPTY
-        };
-
-        // Filter sibling candidates using inline `first_syms` (1 cache line) before touching `rule_cache`.
-        for i in 0..PRED_WAYS {
-            let cand = pred.cands[i];
-            if cand == NONE {
-                break;
-            }
-            if cand == active_rule || pred.first_syms[i] != active_first_sym {
-                continue;
-            }
-            let mut meta = self.rule_cache[cand as usize];
-            if meta.first_sym == active_first_sym && self.rules[cand as usize].term_len as usize > k
-            {
-                if meta.cache_len == 0 {
-                    if !self.materialize_rule_no_reset(cand) {
+        if let Some(pred_ref) = self.pred_for(prev_sym) {
+            // FastLanes 8-lane branchless SIMD filter across `first_syms` in one cache line!
+            let mut mask = crate::fastlanes::match_lanes_8(&pred_ref.first_syms, active_first_sym);
+            if mask != 0 {
+                let cands = pred_ref.cands;
+                while mask != 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let cand = cands[i];
+                    if cand == NONE || cand == active_rule {
                         continue;
                     }
-                    meta = self.rule_cache[cand as usize];
-                }
-                let cs = meta.cache_start as usize;
-                if self.cache_terms[cs + k] == value
-                    && (k <= 1
-                        || (self.cache_terms[cs + k - 1] == self.cache_terms[active_start + k - 1]
-                            && self.cache_terms[cs..cs + k]
-                                == self.cache_terms[active_start..active_start + k]))
-                {
-                    let new_off = (k + 1) as u32;
-                    self.cursor = ReplayCursor {
-                        tail,
-                        rule_id: cand,
-                        cache_start: meta.cache_start,
-                        cache_len: meta.cache_len,
-                        offset: new_off,
-                    };
-                    if new_off == meta.cache_len {
-                        self.finish_replay_match(tail);
+                    let mut meta = self.rule_cache[cand as usize];
+                    if meta.first_sym == active_first_sym
+                        && self.rules[cand as usize].term_len as usize > k
+                    {
+                        if meta.cache_len == 0 {
+                            if !self.materialize_rule_no_reset(cand) {
+                                continue;
+                            }
+                            meta = self.rule_cache[cand as usize];
+                        }
+                        let cs = meta.cache_start as usize;
+                        if self.cache_terms[cs + k] == value
+                            && (k <= 1
+                                || (self.cache_terms[cs + k - 1]
+                                    == self.cache_terms[active_start + k - 1]
+                                    && crate::fastlanes::first_mismatch(
+                                        &self.cache_terms[cs..cs + k],
+                                        &self.cache_terms[active_start..active_start + k],
+                                    ) == k))
+                        {
+                            let new_off = (k + 1) as u32;
+                            self.cursor = ReplayCursor {
+                                tail,
+                                rule_id: cand,
+                                cache_start: meta.cache_start,
+                                cache_len: meta.cache_len,
+                                offset: new_off,
+                            };
+                            if new_off == meta.cache_len {
+                                self.finish_replay_match(tail);
+                            }
+                            return;
+                        }
                     }
-                    return;
                 }
             }
         }
@@ -904,8 +1075,10 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
                 if self.cache_terms[cs + k] == value
                     && (k <= 1
                         || (self.cache_terms[cs + k - 1] == self.cache_terms[active_start + k - 1]
-                            && self.cache_terms[cs..cs + k]
-                                == self.cache_terms[active_start..active_start + k]))
+                            && crate::fastlanes::first_mismatch(
+                                &self.cache_terms[cs..cs + k],
+                                &self.cache_terms[active_start..active_start + k],
+                            ) == k))
                 {
                     let new_off = (k + 1) as u32;
                     self.cursor = ReplayCursor {
@@ -944,6 +1117,7 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
         } else {
             self.commit_rule_prefix(tail, rule_id, k);
         }
+        self.learn_from_tail(tail);
     }
 
     /// Two-phase O(log k) prefix commit: collects maximal complete sub-rule symbols
@@ -1057,19 +1231,15 @@ impl<T: Hash + Eq + Clone> Grammar<T> {
             pred.first_syms[0] = first_sym;
             return;
         }
-        // Move `rid` to MRU position 0, shifting prior entries right without duplicating `rid`.
-        let mut pos = PRED_WAYS - 1;
-        for (i, &cand) in pred.cands.iter().enumerate().skip(1) {
-            if cand == rid {
-                pos = i;
-                break;
-            }
-        }
-        while pos > 0 {
-            pred.cands[pos] = pred.cands[pos - 1];
-            pred.first_syms[pos] = pred.first_syms[pos - 1];
-            pos -= 1;
-        }
+        // Move `rid` to MRU position 0 using FastLanes branchless 8-lane match mask.
+        let mask = crate::fastlanes::match_lanes_8(&pred.cands, rid);
+        let pos = if mask != 0 {
+            mask.trailing_zeros() as usize
+        } else {
+            PRED_WAYS - 1
+        };
+        pred.cands.copy_within(0..pos, 1);
+        pred.first_syms.copy_within(0..pos, 1);
         pred.cands[0] = rid;
         pred.first_syms[0] = first_sym;
     }

@@ -203,7 +203,7 @@ impl TraceRecorder {
                 docs.extend_document_from_slice(exec_id, slice);
             }
             GrammarStore::Rle(docs) => {
-                docs.extend_document(exec_id, slice.iter().copied());
+                docs.extend_document_from_slice(exec_id, slice);
             }
             GrammarStore::LogOnly {
                 total_input,

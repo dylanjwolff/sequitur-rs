@@ -1,6 +1,56 @@
 use slotmap::DefaultKey;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+
+/// Fast non-cryptographic 64-bit mixer for `SymbolHash`, replacing SipHash (`DefaultHasher`)
+/// in `RleGrammar` digram lookups.
+struct FastSymbolHasher(u64);
+
+impl Hasher for FastSymbolHasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let v = u64::from_ne_bytes(chunk);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+        for &b in remainder {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        x ^ (x >> 33)
+    }
+}
 
 /// Symbol types in the Sequitur grammar.
 ///
@@ -38,29 +88,30 @@ pub(crate) struct SymbolHash(u64);
 
 impl SymbolHash {
     /// Creates a hash from a symbol.
+    #[inline]
     pub(crate) fn from_symbol<T: Hash>(symbol: &Symbol<T>) -> Self {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FastSymbolHasher(0);
         match symbol {
             Symbol::Value(v) => {
-                0u8.hash(&mut hasher);
+                hasher.write_u8(0);
                 v.hash(&mut hasher);
             }
             Symbol::RuleRef { rule_id } => {
-                1u8.hash(&mut hasher);
-                rule_id.hash(&mut hasher);
+                hasher.write_u8(1);
+                hasher.write_u32(*rule_id);
             }
             Symbol::RuleHead { rule_id, .. } => {
-                2u8.hash(&mut hasher);
-                rule_id.hash(&mut hasher);
+                hasher.write_u8(2);
+                hasher.write_u32(*rule_id);
             }
             Symbol::RuleTail => {
-                3u8.hash(&mut hasher);
+                hasher.write_u8(3);
             }
             Symbol::DocHead { .. } => {
-                4u8.hash(&mut hasher);
+                hasher.write_u8(4);
             }
             Symbol::DocTail => {
-                5u8.hash(&mut hasher);
+                hasher.write_u8(5);
             }
         }
         SymbolHash(hasher.finish())

@@ -448,4 +448,64 @@ mod rle_documents_tests {
             }
         }));
     }
+
+    #[test]
+    fn test_rle_extend_from_slice_matches_push_exact() {
+        let mut input = Vec::new();
+        for round in 0..5u8 {
+            input.extend(std::iter::repeat_n(round % 3, 17 + (round as usize) * 5));
+            input.extend_from_slice(&[0, 1, 0, 1, 2, 2, 2, 0, 1, 2]);
+        }
+
+        let mut seq_push = crate::SequiturRle::new();
+        for &b in &input {
+            seq_push.push(b);
+        }
+        let mut seq_slice = crate::SequiturRle::new();
+        seq_slice.extend_from_slice(&input);
+        let mut seq_iter = crate::SequiturRle::new();
+        seq_iter.extend(input.iter().copied());
+
+        assert_eq!(seq_push.iter().copied().collect::<Vec<_>>(), input);
+        assert_eq!(seq_slice.iter().copied().collect::<Vec<_>>(), input);
+        assert_eq!(seq_iter.iter().copied().collect::<Vec<_>>(), input);
+        assert_eq!(seq_push.iter().count(), input.len());
+        assert_eq!(seq_slice.iter().count(), input.len());
+        assert_eq!(
+            seq_push.stats().grammar_nodes,
+            seq_slice.stats().grammar_nodes
+        );
+        assert_eq!(
+            seq_push.stats().grammar_nodes,
+            seq_iter.stats().grammar_nodes
+        );
+
+        let mut docs_push = SequiturDocumentsRle::new();
+        let mut docs_slice = SequiturDocumentsRle::new();
+        for &b in &input {
+            docs_push.push_to_document(1u32, b);
+        }
+        docs_slice.extend_document_from_slice(1u32, &input);
+        assert_eq!(
+            docs_push
+                .iter_document(&1)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            input
+        );
+        assert_eq!(
+            docs_slice
+                .iter_document(&1)
+                .unwrap()
+                .copied()
+                .collect::<Vec<_>>(),
+            input
+        );
+        assert_eq!(docs_slice.iter_document(&1).unwrap().count(), input.len());
+        assert_eq!(
+            docs_push.overall_stats().total_grammar_nodes,
+            docs_slice.overall_stats().total_grammar_nodes
+        );
+    }
 }

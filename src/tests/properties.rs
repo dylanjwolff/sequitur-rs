@@ -258,13 +258,19 @@ proptest! {
         for &b in &input {
             seq_push.push(b);
         }
-        // Verify lossless iteration and exact length BEFORE flushing in-flight replay!
+        // Verify lossless iteration, bulk decode_into, and exact length BEFORE flushing in-flight replay!
         let mid_iter: Vec<u8> = seq_push.iter().copied().collect();
         prop_assert_eq!(&mid_iter, &input);
+        let mut mid_decoded = Vec::new();
+        seq_push.decode_into(&mut mid_decoded);
+        prop_assert_eq!(&mid_decoded, &input);
         prop_assert_eq!(seq_push.iter().len(), input.len());
         let _ = seq_push.stats();
 
         seq_push.flush();
+        let mut flushed_decoded = Vec::new();
+        seq_slice.decode_into(&mut flushed_decoded);
+        prop_assert_eq!(&flushed_decoded, &input);
 
         let s_iter = seq_iter.stats();
         let s_slice = seq_slice.stats();
@@ -292,11 +298,19 @@ proptest! {
                 d_push.push_to_document(*doc_id, b);
             }
         }
-        // Check lossless roundtrip BEFORE calling flush() on `d_push`!
+        // Check lossless roundtrip (both iter_document and decode_document_into) BEFORE calling flush() on `d_push`!
         for (doc_id, _) in &docs_in {
             let expected: Vec<u8> = d_slice.iter_document(doc_id).unwrap().copied().collect();
             let got: Vec<u8> = d_push.iter_document(doc_id).unwrap().copied().collect();
-            prop_assert_eq!(got, expected);
+            prop_assert_eq!(&got, &expected);
+
+            let mut decoded = Vec::new();
+            prop_assert!(d_push.decode_document_into(doc_id, &mut decoded));
+            prop_assert_eq!(&decoded, &expected);
+
+            let mut decoded_slice = Vec::new();
+            prop_assert!(d_slice.decode_document_into(doc_id, &mut decoded_slice));
+            prop_assert_eq!(&decoded_slice, &expected);
         }
         d_push.flush();
 

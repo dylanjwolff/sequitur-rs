@@ -25,6 +25,9 @@ pub(crate) struct RleGrammar<T> {
 
     /// ID generator with reuse
     pub id_gen: IdGenerator,
+
+    /// Reusable L1-resident staging vector for vectorized run collapsing.
+    pub stage_buf: Vec<T>,
 }
 
 impl<T> RleGrammar<T> {
@@ -35,6 +38,7 @@ impl<T> RleGrammar<T> {
             digram_index: HashMap::default(),
             rule_index: HashMap::default(),
             id_gen: IdGenerator::new(),
+            stage_buf: Vec::new(),
         }
     }
 }
@@ -745,12 +749,9 @@ impl<T: Hash + Eq + Clone> RleGrammar<T> {
     #[inline]
     fn increment_if_rule(&mut self, key: DefaultKey) {
         if let Symbol::RuleRef { rule_id } = self.symbols[key].symbol {
-            // Increment by run count
             let run = self.symbols[key].run;
             if let Some(&head_key) = self.rule_index.get(&rule_id) {
-                for _ in 0..run {
-                    self.increment_rule_count(head_key);
-                }
+                self.increment_rule_count_by(head_key, run);
             }
         }
     }
@@ -758,18 +759,20 @@ impl<T: Hash + Eq + Clone> RleGrammar<T> {
     #[inline]
     fn decrement_if_rule(&mut self, key: DefaultKey) {
         if let Symbol::RuleRef { rule_id } = self.symbols[key].symbol {
-            // Decrement by run count
             let run = self.symbols[key].run;
             if let Some(&head_key) = self.rule_index.get(&rule_id) {
-                for _ in 0..run {
-                    self.decrement_rule_count(head_key);
-                }
+                self.decrement_rule_count_by(head_key, run);
             }
         }
     }
 
     #[inline]
     fn increment_rule_count(&mut self, head_key: DefaultKey) {
+        self.increment_rule_count_by(head_key, 1);
+    }
+
+    #[inline]
+    fn increment_rule_count_by(&mut self, head_key: DefaultKey, delta: u32) {
         if let Symbol::RuleHead {
             rule_id,
             count,
@@ -778,24 +781,24 @@ impl<T: Hash + Eq + Clone> RleGrammar<T> {
         {
             self.symbols[head_key].symbol = Symbol::RuleHead {
                 rule_id,
-                count: count + 1,
+                count: count + delta,
                 tail,
             };
         }
     }
 
     #[inline]
-    fn decrement_rule_count(&mut self, head_key: DefaultKey) {
+    fn decrement_rule_count_by(&mut self, head_key: DefaultKey, delta: u32) {
         if let Symbol::RuleHead {
             rule_id,
             count,
             tail,
         } = self.symbols[head_key].symbol
         {
-            debug_assert!(count > 0, "Cannot decrement count below 0");
+            debug_assert!(count >= delta, "Cannot decrement count below 0");
             self.symbols[head_key].symbol = Symbol::RuleHead {
                 rule_id,
-                count: count - 1,
+                count: count - delta,
                 tail,
             };
         }

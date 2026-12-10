@@ -10,13 +10,15 @@ const INLINE_STACK_CAP: usize = 32;
 ///
 /// Independently decompresses one document from the shared grammar without
 /// touching other documents. Uses a zero-allocation inline stack for rule nesting
-/// up to depth 32 with heap overflow fallback.
+/// up to depth 32 with heap overflow fallback, and streams materialized hot-rule
+/// slices directly from `cache_terms`.
 pub struct DocumentIter<'a, T, DocId> {
     grammar: &'a Grammar<T>,
-    current: u32,
+    active_slice: &'a [T],
+    slice_pos: usize,
+    next_node: u32,
     remaining: usize,
     pending: &'a [T],
-    pending_pos: usize,
     inline_stack: [u32; INLINE_STACK_CAP],
     inline_len: usize,
     overflow_stack: Vec<u32>,
@@ -30,19 +32,18 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> DocumentIter<'a, T, Doc
         let start = docs.grammar.nodes[doc_info.head as usize].next;
         let pending = docs.grammar.pending_slice_for(doc_info.tail);
 
-        let mut iter = Self {
+        Some(Self {
             grammar: &docs.grammar,
-            current: NONE,
+            active_slice: &[],
+            slice_pos: 0,
+            next_node: start,
             remaining: doc_info.length,
             pending,
-            pending_pos: 0,
             inline_stack: [0; INLINE_STACK_CAP],
             inline_len: 0,
             overflow_stack: Vec::new(),
             _phantom: std::marker::PhantomData,
-        };
-        iter.current = iter.resolve_forward(start);
-        Some(iter)
+        })
     }
 
     #[inline(always)]
@@ -67,63 +68,79 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> DocumentIter<'a, T, Doc
         }
     }
 
-    #[inline]
-    fn resolve_forward(&mut self, mut idx: u32) -> u32 {
+    #[cold]
+    fn next_chunk(&mut self) -> Option<&'a T> {
         let nodes = &self.grammar.nodes;
         let rules = &self.grammar.rules;
-        loop {
+        let rule_cache = &self.grammar.rule_cache;
+        let cache_terms = &self.grammar.cache_terms;
+        let terminals = &self.grammar.terminals;
+        let mut idx = self.next_node;
+
+        while idx != NONE {
             let node = nodes[idx as usize];
             let sym = node.sym;
             if sym < RULE_REF_BIT {
-                return idx;
+                self.next_node = node.next;
+                self.remaining -= 1;
+                return Some(&terminals[sym as usize]);
             }
             if !is_sentinel(sym) {
                 debug_assert!(is_rule_ref(sym));
+                let rid = rule_id_of(sym) as usize;
+                let entry = rule_cache[rid];
+                if entry.cache_len != 0 {
+                    let start = entry.cache_start as usize;
+                    let end = start + entry.cache_len as usize;
+                    let slice = &cache_terms[start..end];
+                    self.active_slice = slice;
+                    self.slice_pos = 1;
+                    self.next_node = node.next;
+                    self.remaining -= 1;
+                    return Some(&slice[0]);
+                }
                 self.push_stack(node.next);
-                let head = rules[rule_id_of(sym) as usize].head;
+                let head = rules[rid].head;
                 idx = nodes[head as usize].next;
             } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
                 match self.pop_stack() {
                     Some(resume_idx) => idx = resume_idx,
-                    None => return NONE,
+                    None => {
+                        self.next_node = NONE;
+                        break;
+                    }
                 }
             } else {
                 // RuleHead or DocHead
                 idx = node.next;
             }
         }
+
+        if !self.pending.is_empty() {
+            let slice = self.pending;
+            self.pending = &[];
+            self.active_slice = slice;
+            self.slice_pos = 1;
+            self.remaining -= 1;
+            return Some(&slice[0]);
+        }
+
+        None
     }
 }
 
 impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> Iterator for DocumentIter<'a, T, DocId> {
     type Item = &'a T;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        let cur = self.current;
-        if cur == NONE {
-            if self.pending_pos < self.pending.len() {
-                let item = &self.pending[self.pending_pos];
-                self.pending_pos += 1;
-                self.remaining -= 1;
-                return Some(item);
-            }
-            return None;
+        if self.slice_pos < self.active_slice.len() {
+            let item = &self.active_slice[self.slice_pos];
+            self.slice_pos += 1;
+            self.remaining -= 1;
+            return Some(item);
         }
-
-        let node = self.grammar.nodes[cur as usize];
-        let value = &self.grammar.terminals[node.sym as usize];
-        self.remaining -= 1;
-
-        let next_idx = node.next;
-        let next_sym = self.grammar.nodes[next_idx as usize].sym;
-        if next_sym < RULE_REF_BIT {
-            self.current = next_idx;
-        } else {
-            self.current = self.resolve_forward(next_idx);
-        }
-
-        Some(value)
+        self.next_chunk()
     }
 
     #[inline]
@@ -135,37 +152,51 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> Iterator for DocumentIt
     where
         F: FnMut(B, Self::Item) -> B,
     {
-        if self.current != NONE {
-            let nodes = &self.grammar.nodes;
-            let rules = &self.grammar.rules;
-            let terminals = &self.grammar.terminals;
-            let mut node = nodes[self.current as usize];
-            'outer: loop {
-                accum = f(accum, &terminals[node.sym as usize]);
-                let mut next_idx = node.next;
-                loop {
-                    let next_node = nodes[next_idx as usize];
-                    let sym = next_node.sym;
-                    if sym < RULE_REF_BIT {
-                        node = next_node;
-                        break;
-                    }
-                    if !is_sentinel(sym) {
-                        self.push_stack(next_node.next);
-                        let head = rules[rule_id_of(sym) as usize].head;
-                        next_idx = nodes[head as usize].next;
-                    } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
-                        match self.pop_stack() {
-                            Some(resume_idx) => next_idx = resume_idx,
-                            None => break 'outer,
-                        }
-                    } else {
-                        next_idx = next_node.next;
-                    }
-                }
+        if self.slice_pos < self.active_slice.len() {
+            for item in &self.active_slice[self.slice_pos..] {
+                accum = f(accum, item);
             }
         }
-        for item in &self.pending[self.pending_pos..] {
+
+        let nodes = &self.grammar.nodes;
+        let rules = &self.grammar.rules;
+        let rule_cache = &self.grammar.rule_cache;
+        let cache_terms = &self.grammar.cache_terms;
+        let terminals = &self.grammar.terminals;
+        let mut idx = self.next_node;
+
+        while idx != NONE {
+            let node = nodes[idx as usize];
+            let sym = node.sym;
+            if sym < RULE_REF_BIT {
+                accum = f(accum, &terminals[sym as usize]);
+                idx = node.next;
+            } else if !is_sentinel(sym) {
+                let rid = rule_id_of(sym) as usize;
+                let entry = rule_cache[rid];
+                if entry.cache_len != 0 {
+                    let start = entry.cache_start as usize;
+                    let end = start + entry.cache_len as usize;
+                    for item in &cache_terms[start..end] {
+                        accum = f(accum, item);
+                    }
+                    idx = node.next;
+                } else {
+                    self.push_stack(node.next);
+                    let head = rules[rid].head;
+                    idx = nodes[head as usize].next;
+                }
+            } else if sym == SYM_RULE_TAIL || sym == SYM_DOC_TAIL {
+                match self.pop_stack() {
+                    Some(resume_idx) => idx = resume_idx,
+                    None => break,
+                }
+            } else {
+                idx = node.next;
+            }
+        }
+
+        for item in self.pending {
             accum = f(accum, item);
         }
         accum
@@ -195,6 +226,22 @@ impl<T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> SequiturDocuments<T, DocId>
     /// ```
     pub fn iter_document(&self, doc_id: &DocId) -> Option<DocumentIter<'_, T, DocId>> {
         DocumentIter::new(self, doc_id)
+    }
+
+    /// Bulk-decompresses a specific document into `out`, copying materialized
+    /// hot-rule slices directly via `extend_from_slice` (`memcpy`).
+    ///
+    /// Returns `true` if the document exists, or `false` if absent.
+    pub fn decode_document_into(&self, doc_id: &DocId, out: &mut Vec<T>) -> bool {
+        let Some(&idx) = self.documents.get(doc_id) else {
+            return false;
+        };
+        let doc_info = self.doc_infos[idx];
+        out.reserve(doc_info.length);
+        let start = self.grammar.nodes[doc_info.head as usize].next;
+        let pending = self.grammar.pending_slice_for(doc_info.tail);
+        self.grammar.decode_chain_into(start, pending, out);
+        true
     }
 }
 

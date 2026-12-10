@@ -101,11 +101,80 @@ impl<T: Hash + Eq + Clone> SequiturRle<T> {
         }
     }
 
-    /// Extends the sequence with multiple values.
-    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        for value in iter {
-            self.push(value);
+    /// Appends a contiguous run of `count` identical copies of `value` with exact
+    /// equivalence to calling [`push`](Self::push) `count` times.
+    #[inline]
+    fn push_run(&mut self, value: T, mut count: usize) {
+        let tail_key = self.sequence_end;
+        while count > 0 {
+            let prev_key = self.grammar.symbols[tail_key].prev;
+            if let Some(prev) = prev_key {
+                if let Symbol::Value(ref prev_val) = self.grammar.symbols[prev].symbol {
+                    if prev_val == &value {
+                        let avail = (u32::MAX - self.grammar.symbols[prev].run) as usize;
+                        let add = count.min(avail);
+                        if add > 0 {
+                            self.grammar.symbols[prev].run += add as u32;
+                            self.length += add;
+                            count -= add;
+                            if count == 0 {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if count == 1 {
+                self.push(value);
+                return;
+            }
+            self.push(value.clone());
+            count -= 1;
         }
+    }
+
+    /// Extends the sequence from a contiguous slice using FastLanes-style
+    /// auto-vectorized run-length scanning (`count_run_prefix`).
+    pub fn extend_from_slice(&mut self, slice: &[T]) {
+        let mut pos = 0;
+        let len = slice.len();
+        while pos < len {
+            let val = &slice[pos];
+            let run = 1 + crate::fastlanes::count_run_prefix(&slice[pos + 1..], val);
+            self.push_run(val.clone(), run);
+            pos += run;
+        }
+    }
+
+    /// Extends the sequence with multiple values using L1-resident vector staging
+    /// and auto-vectorized run-length collapsing.
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+        let chunk_cap = crate::fastlanes::vector_chunk_len::<T>();
+        let mut buf = std::mem::take(&mut self.grammar.stage_buf);
+        let (lower, upper) = iter.size_hint();
+        let initial_cap = upper.unwrap_or(lower).min(chunk_cap);
+        if buf.capacity() < initial_cap {
+            buf.reserve(initial_cap - buf.capacity());
+        }
+
+        loop {
+            buf.clear();
+            buf.extend(iter.by_ref().take(chunk_cap));
+            if buf.is_empty() {
+                break;
+            }
+            self.extend_from_slice(&buf);
+            if buf.len() < chunk_cap {
+                break;
+            }
+            if buf.capacity() < chunk_cap {
+                buf.reserve(chunk_cap - buf.capacity());
+            }
+        }
+
+        buf.clear();
+        self.grammar.stage_buf = buf;
     }
 
     /// Returns the number of values added to the sequence.

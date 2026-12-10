@@ -4,22 +4,31 @@ use crate::symbol::Symbol;
 use slotmap::DefaultKey;
 use std::hash::Hash;
 
+const INLINE_STACK_CAP: usize = 32;
+
 /// Iterator over a single document in SequiturDocumentsRle.
 ///
-/// Expands RuleRefs and run-length encoding during iteration.
+/// Expands RuleRefs and run-length encoding during iteration using a
+/// zero-allocation inline stack, a cached `&'a T` run reference, and fused
+/// `fold()` run emission.
 pub struct RleDocumentIter<'a, T, DocId> {
     grammar: &'a RleGrammar<T>,
-    current: Option<DefaultKey>,
-    /// Remaining count for the current symbol's run
+    next_key: Option<DefaultKey>,
+    current_val: Option<&'a T>,
+    /// Remaining count for `current_val`
     remaining_run: u32,
-    /// Stack for tracking rule expansion
-    stack: Vec<StackEntry>,
+    /// Inline stack for tracking rule expansion
+    inline_stack: [StackEntry; INLINE_STACK_CAP],
+    inline_len: usize,
+    overflow_stack: Vec<StackEntry>,
     _doc_id: std::marker::PhantomData<DocId>,
 }
 
 /// Stack entry for tracking position during rule expansion.
+#[derive(Clone, Copy, Default)]
 struct StackEntry {
     key: DefaultKey,
+    rule_first: DefaultKey,
     /// Remaining run count when we descended into a rule
     remaining_run: u32,
 }
@@ -31,123 +40,109 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> RleDocumentIter<'a, T, 
         doc_id: &DocId,
     ) -> Option<Self> {
         let doc_info = sequitur.documents.get(doc_id)?;
+        let start = sequitur.grammar.symbols[doc_info.head].next;
 
-        let start = sequitur.grammar.symbols[doc_info.head]
-            .next
-            .expect("DocHead should have next");
-
-        let mut iter = Self {
+        Some(Self {
             grammar: &sequitur.grammar,
-            current: None,
+            next_key: start,
+            current_val: None,
             remaining_run: 0,
-            stack: Vec::new(),
+            inline_stack: [StackEntry::default(); INLINE_STACK_CAP],
+            inline_len: 0,
+            overflow_stack: Vec::new(),
             _doc_id: std::marker::PhantomData,
-        };
-
-        iter.resolve_to_value(start);
-        Some(iter)
+        })
     }
 
-    /// Resolves forward through the grammar to find the next Value symbol.
-    fn resolve_to_value(&mut self, mut key: DefaultKey) {
+    #[inline(always)]
+    fn push_stack(&mut self, entry: StackEntry) {
+        if self.inline_len < INLINE_STACK_CAP {
+            self.inline_stack[self.inline_len] = entry;
+            self.inline_len += 1;
+        } else {
+            self.overflow_stack.push(entry);
+        }
+    }
+
+    #[inline(always)]
+    fn pop_stack(&mut self) -> Option<StackEntry> {
+        if !self.overflow_stack.is_empty() {
+            self.overflow_stack.pop()
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline_stack[self.inline_len])
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    fn next_run(&mut self) -> Option<&'a T> {
+        let mut key = self.next_key?;
         loop {
-            match &self.grammar.symbols[key].symbol {
-                Symbol::Value(_) => {
-                    self.current = Some(key);
-                    self.remaining_run = self.grammar.symbols[key].run;
-                    return;
+            let node = &self.grammar.symbols[key];
+            match &node.symbol {
+                Symbol::Value(v) => {
+                    self.next_key = node.next;
+                    self.current_val = Some(v);
+                    self.remaining_run = node.run - 1;
+                    return Some(v);
                 }
 
                 Symbol::RuleRef { rule_id } => {
-                    let run = self.grammar.symbols[key].run;
-                    self.stack.push(StackEntry {
-                        key,
-                        remaining_run: run,
-                    });
-
                     let rule_head = *self
                         .grammar
                         .rule_index
                         .get(rule_id)
                         .expect("Rule should exist");
-                    key = self.grammar.symbols[rule_head]
+                    let rule_first = self.grammar.symbols[rule_head]
                         .next
                         .expect("Rule should have content");
+                    self.push_stack(StackEntry {
+                        key,
+                        rule_first,
+                        remaining_run: node.run,
+                    });
+                    key = rule_first;
                 }
 
                 Symbol::RuleHead { .. } | Symbol::DocHead { .. } => {
-                    key = self.grammar.symbols[key]
-                        .next
-                        .expect("Head should have next");
+                    key = node.next?;
                 }
 
                 Symbol::RuleTail => {
-                    if let Some(entry) = self.stack.pop() {
-                        let new_remaining = entry.remaining_run - 1;
-                        if new_remaining > 0 {
-                            self.stack.push(StackEntry {
-                                key: entry.key,
-                                remaining_run: new_remaining,
-                            });
-
-                            if let Symbol::RuleRef { rule_id } =
-                                self.grammar.symbols[entry.key].symbol
-                            {
-                                let rule_head = *self
-                                    .grammar
-                                    .rule_index
-                                    .get(&rule_id)
-                                    .expect("Rule should exist");
-                                key = self.grammar.symbols[rule_head]
-                                    .next
-                                    .expect("Rule should have content");
-                                continue;
-                            }
+                    if let Some(mut entry) = self.pop_stack() {
+                        entry.remaining_run -= 1;
+                        if entry.remaining_run > 0 {
+                            let rf = entry.rule_first;
+                            self.push_stack(entry);
+                            key = rf;
+                            continue;
                         }
-
                         if let Some(next) = self.grammar.symbols[entry.key].next {
                             key = next;
                             continue;
                         }
                     }
-
-                    self.current = None;
+                    self.next_key = None;
+                    self.current_val = None;
                     self.remaining_run = 0;
-                    return;
+                    return None;
                 }
 
                 Symbol::DocTail => {
-                    // End of document - but check if we're inside a rule
-                    if let Some(entry) = self.stack.pop() {
+                    if let Some(entry) = self.pop_stack() {
                         if let Some(next) = self.grammar.symbols[entry.key].next {
                             key = next;
                             continue;
                         }
                     }
-                    self.current = None;
+                    self.next_key = None;
+                    self.current_val = None;
                     self.remaining_run = 0;
-                    return;
+                    return None;
                 }
             }
-        }
-    }
-
-    /// Advances to the next value.
-    fn advance(&mut self) {
-        if self.remaining_run > 1 {
-            self.remaining_run -= 1;
-            return;
-        }
-
-        let Some(current) = self.current else {
-            return;
-        };
-
-        if let Some(next) = self.grammar.symbols[current].next {
-            self.resolve_to_value(next);
-        } else {
-            self.current = None;
-            self.remaining_run = 0;
         }
     }
 }
@@ -157,17 +152,85 @@ impl<'a, T: Hash + Eq + Clone, DocId: Hash + Eq + Clone> Iterator
 {
     type Item = &'a T;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
-        let current_key = self.current?;
+        if self.remaining_run > 0 {
+            self.remaining_run -= 1;
+            return self.current_val;
+        }
+        self.next_run()
+    }
 
-        let value = match &self.grammar.symbols[current_key].symbol {
-            Symbol::Value(v) => v,
-            _ => unreachable!("current should always be a Value symbol"),
+    fn fold<B, F>(mut self, mut accum: B, mut f: F) -> B
+    where
+        F: FnMut(B, Self::Item) -> B,
+    {
+        if self.remaining_run > 0 {
+            if let Some(val) = self.current_val {
+                for _ in 0..self.remaining_run {
+                    accum = f(accum, val);
+                }
+            }
+        }
+        let Some(mut key) = self.next_key else {
+            return accum;
         };
-
-        self.advance();
-
-        Some(value)
+        let symbols = &self.grammar.symbols;
+        let rule_index = &self.grammar.rule_index;
+        loop {
+            let node = &symbols[key];
+            match &node.symbol {
+                Symbol::Value(v) => {
+                    for _ in 0..node.run {
+                        accum = f(accum, v);
+                    }
+                    match node.next {
+                        Some(n) => key = n,
+                        None => break,
+                    }
+                }
+                Symbol::RuleRef { rule_id } => {
+                    let rule_head = *rule_index.get(rule_id).expect("Rule should exist");
+                    let rule_first = symbols[rule_head].next.expect("Rule should have content");
+                    self.push_stack(StackEntry {
+                        key,
+                        rule_first,
+                        remaining_run: node.run,
+                    });
+                    key = rule_first;
+                }
+                Symbol::RuleHead { .. } | Symbol::DocHead { .. } => match node.next {
+                    Some(n) => key = n,
+                    None => break,
+                },
+                Symbol::RuleTail => {
+                    if let Some(mut entry) = self.pop_stack() {
+                        entry.remaining_run -= 1;
+                        if entry.remaining_run > 0 {
+                            let rf = entry.rule_first;
+                            self.push_stack(entry);
+                            key = rf;
+                            continue;
+                        }
+                        if let Some(next) = symbols[entry.key].next {
+                            key = next;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Symbol::DocTail => {
+                    if let Some(entry) = self.pop_stack() {
+                        if let Some(next) = symbols[entry.key].next {
+                            key = next;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        accum
     }
 }
 

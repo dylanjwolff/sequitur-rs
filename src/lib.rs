@@ -76,6 +76,7 @@
 
 mod documents;
 mod documents_iter;
+mod fastlanes;
 mod grammar;
 mod id_gen;
 mod iter;

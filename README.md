@@ -84,12 +84,18 @@ The core `Grammar` engine is optimized for both general throughput and high cach
 - **Compact Arena & Symbol Packing**: Flat 12-byte doubly-linked `Vec<Node>` arena with LIFO recycling, interned `u32` terminals, dense 16-byte `Vec<RuleMeta>` storage, and exact injective `u64` digram keys.
 - **Fast Digram Index & In-Place Tail Reduction**: SwissTable `HashMap` with a zero-seed 1-multiply 64-bit mixer, `COMPLETE_RULE_BIT` tagging to bypass pointer chases on rule reuse, and an iterative register-resident tail-reduction loop in `append_symbol`.
 - **Speculative Rule-Replay Automaton**: Lazily materializes hot rules into a bounded contiguous arena (`cache_terms`) on first hit, predicts successor rules via 64-byte single-cache-line 8-way transition predictors with inline `first_sym` tags (plus a 2-way global re-entry table), performs zero-rollback sibling switching on prefix divergences, and commits partial matches in O(log k) time via two-phase sub-rule emission. In-flight speculative matches are transparently yielded by `iter()` / `iter_document()` and automatically flushed by `extend*`, document switches, or explicit `flush()`.
+- **FastLanes-Inspired Portable Vectorization & Fused Decoding (`fastlanes.rs`)**:
+  - **L1-Resident Vector Staging**: `extend` / `extend_document` stage arbitrary iterators into a reusable L1-resident buffer (up to 1024 elements) to amortize control flow and unlock slice-level matching and run-length collapsing (`SequiturRle::extend_from_slice`, `SequiturDocumentsRle::extend_document_from_slice`).
+  - **Portable Auto-Vectorized Virtual-Register Kernels**: Pure safe scalar Rust kernels (`first_mismatch`, `count_run_prefix`, `match_lanes_8`) operate on compile-time fixed-width blocks (up to 1024-bit virtual registers) with 4-accumulator dependency-free reductions so LLVM auto-vectorizes across SSE2/AVX2/AVX-512/NEON without platform-specific intrinsics, combined with 2-symbol lookahead pre-filtering to avoid false-start replay aborts.
+  - **Fused Cached-Slice Iteration & Bulk Decoding**: `SequiturIter` and `DocumentIter` stream materialized `cache_terms` spans directly in `next()` and `fold()` without per-symbol linked-list pointer chasing, and `decode_into` / `decode_document_into` bulk-copy cached spans via `extend_from_slice`. `RleSequiturIter` / `RleDocumentIter` use an inline stack, cached run-value references, and fused run loops, while `RleGrammar` replaces SipHash with a 1-multiply mixer.
 
 ## References
 
 - [Original Sequitur Website](http://www.sequitur.info/)
 - Nevill-Manning, C.G. and Witten, I.H. (1997) "Identifying Hierarchical Structure in Sequences: A linear-time algorithm"
 - Larsson, N.J. and Moffat, A. (2000) "Off-line dictionary-based compression" (Re-Pair)
+- Afroozeh, A. and Boncz, P. (2023) "The FastLanes Compression Layout: Decoding >100 Billion Integers per Second with Scalar Code" (PVLDB 16(9))
+- Gates, N. (2024) ["Life in the FastLanes"](https://spiraldb.com/blog/life-in-the-fastlanes) (SpiralDB Engineering Blog)
 
 ## Contributing
 
