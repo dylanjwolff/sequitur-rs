@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "sequitur-trace"]
+resolver = "2"
+
 [package]
 name = "sequitur-rs"
 version = "0.1.0"

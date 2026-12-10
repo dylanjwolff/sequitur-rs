@@ -1,47 +1,99 @@
 # sequitur-rs
 
-A Rust implementation of the Sequitur algorithm for incremental context-free grammar compression.
+A Rust workspace implementing context-free grammar compression algorithms and LLVM-based branch trace compression for fuzzing.
 
-## Overview
+## Workspace Crates
 
-Sequitur maintains a context-free grammar that compresses input sequences while enforcing two fundamental constraints:
-
-1. **Digram Uniqueness**: No pair of consecutive symbols (digram) appears more than once in the grammar
-2. **Rule Utility**: Every rule must be used at least twice
-
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-sequitur-rs = { path = "." }
-```
+- **`sequitur-rs`** (root crate):
+  - **`Sequitur` / `SequiturDocuments`**: Incremental context-free grammar compression enforcing Digram Uniqueness and Rule Utility, with multi-document shared grammar support, slice fast paths (`extend_from_slice`, `extend_document_from_slice`), and explicit `flush()`.
+  - **`SequiturRle` / `SequiturDocumentsRle`**: Run-length encoded Sequitur for sequences with long repeated runs.
+  - **`Repair`**: Offline O(n) Larsson & Moffat RePair grammar compressor.
+- **`sequitur-trace`** (`sequitur-trace/`):
+  - **LLVM New Pass Manager plugin (`libsequitur_branch_pass.so`)**: Instruments conditional branches and `switch` edges across single- or multi-translation-unit C/C++ programs with globally unique `u32` branch IDs.
+  - **In-process libFuzzer runtime (`libsequitur_trace.a` + `sequitur_fuzzer_wrap.o`)**: Wraps `LLVMFuzzerTestOneInput` via `-Wl,--wrap=LLVMFuzzerTestOneInput`, buffers taken branch IDs in a lock-free thread-local vector during each execution, and commits each execution as a separate document into a shared `SequiturDocuments` (or `SequiturDocumentsRle`) grammar in-process.
+  - **Trace logging & offline benchmarking**: Streams raw execution traces to binary `.sqtr` files (`SEQUITUR_TRACE_LOG`) for debugging, lossless verification, and Criterion benchmarking.
 
 ## Examples
 
-Run the file compression example:
+### File Compression (`sequitur-rs`)
 
 ```bash
 cargo run --example main <filename>
+cargo run --example documents
 ```
 
-This will:
-1. Read the file byte-by-byte
-2. Build the grammar
-3. Verify reconstruction matches original
-4. Print compression statistics
+### Instrumenting and Fuzzing a C/C++ Target (`sequitur-trace`)
 
-## Performance
+Build `sequitur-trace` in release mode (requires LLVM/Clang development headers, e.g. LLVM 20):
+
+```bash
+cargo build --release -p sequitur-trace
+```
+
+Compile and link a C/C++ libFuzzer / OSS-Fuzz target (for example `madler/zlib` with OSS-Fuzz's `zlib_uncompress_fuzzer.cc`):
+
+```bash
+./target/release/sequitur-trace build-fuzzer \
+  -o zlib_uncompress_fuzzer \
+  -O2 -I /path/to/zlib \
+  /path/to/zlib/adler32.c /path/to/zlib/compress.c /path/to/zlib/crc32.c \
+  /path/to/zlib/deflate.c /path/to/zlib/infback.c /path/to/zlib/inffast.c \
+  /path/to/zlib/inflate.c /path/to/zlib/inftrees.c /path/to/zlib/trees.c \
+  /path/to/zlib/uncompr.c /path/to/zlib/zutil.c \
+  /path/to/zlib/zlib_uncompress_fuzzer.cc
+```
+
+Run the instrumented fuzzer in-process (each execution becomes a new document in the shared Sequitur grammar):
+
+```bash
+SEQUITUR_BACKEND=sequitur SEQUITUR_TRACE_LOG=zlib.sqtr \
+  ./zlib_uncompress_fuzzer -runs=2000 corpus_dir/
+```
+
+Runtime environment variables:
+- `SEQUITUR_BACKEND`: `sequitur` (default), `rle`, or `none` (log-only)
+- `SEQUITUR_MODE`: `buffered` (default, per-execution TLS buffer) or `incremental` (push directly into Sequitur on every branch with zero raw trace buffer — ideal for very long individual traces)
+- `SEQUITUR_INCREMENTAL`: `1` or `0` shorthand for `SEQUITUR_MODE=incremental` / `buffered` (you can also pass `--incremental` to `sequitur-trace build-fuzzer` to make incremental mode the binary's default)
+- `SEQUITUR_TRACE_LOG`: optional `.sqtr` binary trace log output path
+- `SEQUITUR_STATS_OUT`: optional file path for summary stats (and per-exec deltas)
+- `SEQUITUR_RECORD_DELTAS`: `1` or `0` to toggle per-execution delta tracking
+- `SEQUITUR_MAX_BRANCHES`: optional per-execution branch cap
+- `SEQUITUR_QUIET`: `1` to suppress exit summary on stderr
+
+Analyze and losslessly verify a logged `.sqtr` trace offline across `SequiturDocuments`, `SequiturDocumentsRle`, and `Repair`:
+
+```bash
+./target/release/sequitur-trace compress-log zlib.sqtr
+```
+
+### Benchmarks
+
+```bash
+# Core sequitur-rs benchmarks
+cargo bench
+
+# Trace compression benchmarks (synthetic or real logged .sqtr trace)
+cargo bench -p sequitur-trace
+SEQUITUR_BENCH_TRACE_LOG=zlib.sqtr cargo bench -p sequitur-trace
+```
+
+## Performance Architecture (`Sequitur` / `SequiturDocuments`)
+
+The core `Grammar` engine is optimized for both general throughput and high cache-hit workloads (repeated patterns / steady-state fuzzing traces where >95% of pushes do not introduce a new rule):
+
+- **Compact Arena & Symbol Packing**: Flat 12-byte doubly-linked `Vec<Node>` arena with LIFO recycling, interned `u32` terminals, dense 16-byte `Vec<RuleMeta>` storage, and exact injective `u64` digram keys.
+- **Fast Digram Index & In-Place Tail Reduction**: SwissTable `HashMap` with a zero-seed 1-multiply 64-bit mixer, `COMPLETE_RULE_BIT` tagging to bypass pointer chases on rule reuse, and an iterative register-resident tail-reduction loop in `append_symbol`.
+- **Speculative Rule-Replay Automaton**: Lazily materializes hot rules into a bounded contiguous arena (`cache_terms`) on first hit, predicts successor rules via 64-byte single-cache-line 8-way transition predictors with inline `first_sym` tags (plus a 2-way global re-entry table), performs zero-rollback sibling switching on prefix divergences, and commits partial matches in O(log k) time via two-phase sub-rule emission. In-flight speculative matches are transparently yielded by `iter()` / `iter_document()` and automatically flushed by `extend*`, document switches, or explicit `flush()`.
 
 ## References
 
 - [Original Sequitur Website](http://www.sequitur.info/)
 - Nevill-Manning, C.G. and Witten, I.H. (1997) "Identifying Hierarchical Structure in Sequences: A linear-time algorithm"
+- Larsson, N.J. and Moffat, A. (2000) "Off-line dictionary-based compression" (Re-Pair)
 
 ## Contributing
 
 Contributions welcome! Please ensure:
-- All tests pass (`cargo test`)
-- Code follows Rust conventions (`cargo fmt`, `cargo clippy`)
+- All tests pass (`cargo test --workspace`)
+- Code follows Rust conventions (`cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D clippy::all`)
 - New features include tests and documentation

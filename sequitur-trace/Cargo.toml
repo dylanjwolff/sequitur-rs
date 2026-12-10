@@ -1,0 +1,25 @@
+[package]
+name = "sequitur-trace"
+version = "0.1.0"
+edition = "2021"
+description = "LLVM branch-tracing pass and in-process Sequitur grammar compression runtime for fuzzing"
+
+[lib]
+name = "sequitur_trace"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "sequitur-trace"
+path = "src/main.rs"
+
+[dependencies]
+sequitur-rs = { path = ".." }
+
+[dev-dependencies]
+proptest = "1.0"
+tempfile = "3.0"
+criterion = "0.5"
+
+[[bench]]
+name = "trace_compression"
+harness = false
