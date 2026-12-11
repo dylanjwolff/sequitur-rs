@@ -1,4 +1,4 @@
-use crate::grammar::{Grammar, RulesView};
+use crate::grammar::{ChainSymbolsIter, Grammar, RuleKey, RulesView};
 use crate::repair::Repair;
 use std::hash::Hash;
 
@@ -108,6 +108,72 @@ impl<T> Sequitur<T> {
     #[inline]
     pub fn rules(&self) -> RulesView<'_> {
         self.grammar.rules_view()
+    }
+
+    /// Iterates the top-level [`SymbolRef`](crate::SymbolRef) sequence of the
+    /// root sequence (Rule 0), including any uncommitted speculative replay prefix.
+    pub fn root_symbols(&self) -> ChainSymbolsIter<'_> {
+        let meta = self.grammar.rules[0];
+        self.grammar.chain_symbols(meta.head, meta.tail)
+    }
+
+    /// Iterates the [`SymbolRef`](crate::SymbolRef) sequence of a live shared rule
+    /// (excludes the mutable root Rule 0).
+    pub fn rule_symbols(&self, key: RuleKey) -> Option<ChainSymbolsIter<'_>> {
+        if key.id() == 0 {
+            return None;
+        }
+        self.grammar.rule_symbols(key)
+    }
+
+    /// Returns the live [`RuleKey`] for a shared `rule_id` (`rule_id != 0`).
+    #[inline]
+    pub fn rule_key(&self, rule_id: u32) -> Option<RuleKey> {
+        if rule_id == 0 {
+            return None;
+        }
+        self.grammar.rule_key(rule_id)
+    }
+
+    /// Returns `true` if `key` refers to a currently active shared rule (`id != 0`).
+    #[inline]
+    pub fn is_rule_live(&self, key: RuleKey) -> bool {
+        key.id() != 0 && self.grammar.is_rule_live(key)
+    }
+
+    /// Returns the expanded terminal length of a live shared rule (`id != 0`).
+    #[inline]
+    pub fn rule_term_len(&self, key: RuleKey) -> Option<u32> {
+        if key.id() == 0 {
+            return None;
+        }
+        self.grammar.rule_term_len(key)
+    }
+
+    /// Returns the current reference count of a live shared rule (`id != 0`).
+    #[inline]
+    pub fn rule_ref_count(&self, key: RuleKey) -> Option<u32> {
+        if key.id() == 0 {
+            return None;
+        }
+        self.grammar.rule_ref_count(key)
+    }
+
+    /// Resolves an interned terminal ID back to its terminal value `&T`.
+    #[inline]
+    pub fn terminal(&self, term_id: u32) -> Option<&T> {
+        self.grammar.terminals.get(term_id as usize)
+    }
+
+    /// Returns the number of distinct interned terminals in the grammar.
+    #[inline]
+    pub fn num_terminals(&self) -> usize {
+        self.grammar.terminals.len()
+    }
+
+    /// Iterates [`RuleKey`]s of all currently active shared rules (excluding Rule 0).
+    pub fn active_rule_keys(&self) -> impl Iterator<Item = RuleKey> + '_ {
+        self.grammar.active_rule_keys(Some(0))
     }
 
     /// Returns compression statistics.

@@ -1,17 +1,22 @@
 # sequitur-rs
 
-A Rust workspace implementing context-free grammar compression algorithms and LLVM-based branch trace compression for fuzzing.
+A Rust workspace implementing context-free grammar compression algorithms and compressed-trace dynamic program analysis applications (branch tracing and ZipTrack-style multi-threaded data race detection for fuzzing).
 
 ## Workspace Crates
 
-- **`sequitur-rs`** (root crate):
+- **`sequitur-rs`** (root crate — generic compression library):
   - **`Sequitur` / `SequiturDocuments`**: Incremental context-free grammar compression enforcing Digram Uniqueness and Rule Utility, with multi-document shared grammar support, slice fast paths (`extend_from_slice`, `extend_document_from_slice`), and explicit `flush()`.
+  - **Generational Grammar DAG Inspection (`RuleKey`, `SymbolRef`, `ChainSymbolsIter`)**: Zero-allocation inspection of document and rule bodies (`document_symbols`, `rule_symbols`, `terminal`, `is_rule_live`, `rule_term_len`) with monotonic generational `RuleKey`s whose expanded terminal sequence is invariant for the rule's entire active lifetime — enabling compositional downstream analyses to memoize per-rule results safely across executions.
   - **`SequiturRle` / `SequiturDocumentsRle`**: Run-length encoded Sequitur for sequences with long repeated runs.
   - **`Repair` / `RepairDocuments`**: Offline O(n) Larsson & Moffat RePair grammar compressor (single-sequence and boundary-isolated multi-document), convertible directly into live `Sequitur::from_repair` / `SequiturDocuments::from_repair_documents` grammars with Rule-Utility pruning and pre-warmed speculative replay predictors.
 - **`sequitur-trace`** (`sequitur-trace/`):
   - **LLVM New Pass Manager plugin (`libsequitur_branch_pass.so`)**: Instruments conditional branches and `switch` edges across single- or multi-translation-unit C/C++ programs with globally unique `u32` branch IDs.
   - **In-process libFuzzer runtime (`libsequitur_trace.a` + `sequitur_fuzzer_wrap.o`)**: Wraps `LLVMFuzzerTestOneInput` via `-Wl,--wrap=LLVMFuzzerTestOneInput`, buffers taken branch IDs in a lock-free thread-local vector during each execution, and commits each execution as a separate document into a shared `SequiturDocuments` (or `SequiturDocumentsRle`) grammar in-process.
   - **Trace logging & offline benchmarking**: Streams raw execution traces to binary `.sqtr` files (`SEQUITUR_TRACE_LOG`) for debugging, lossless verification, and Criterion benchmarking.
+- **`sequitur-ziptrack`** (`sequitur-ziptrack/`):
+  - **ZipTrack-style Data Race Detection over Compressed Traces**: Implements compositional Happens-Before (`HbZipTrackAnalyzer`) and LockSet (`LockSetZipTrackAnalyzer`) race detectors inspired by Kini, Mathur, and Viswanathan (ESEC/FSE 2018), operating directly over `SequiturDocuments<TraceEvent, u64>` with a persistent rule-keyed KV store (`RuleKey -> Arc<Summary>`) that shares computed race-detection summaries across executions.
+  - **Thread-safe LLVM Pass (`libsequitur_race_pass.so`) & Sync Wrappers (`ziptrack_wrap.o`)**: Instruments escaping non-atomic loads/stores and atomic acquire/release operations, and interposes `pthread_create`, `pthread_join`, `pthread_mutex_*`, `pthread_rwlock_*`, `pthread_cond_*`, and `LLVMFuzzerTestOneInput` with reentrancy guards and strict Happens-Before trace ordering.
+  - **Uncompressed Reference Oracles & Offline Evaluation**: Includes uncompressed FastTrack HB and Eraser LockSet oracles for differential testing and speedup measurement over `.zqtr` binary trace logs.
 
 ## Examples
 
@@ -89,11 +94,48 @@ Analyze and losslessly verify a logged `.sqtr` trace offline across `SequiturDoc
 ./target/release/sequitur-trace compress-log zlib.sqtr
 ```
 
+### Multi-Threaded Data Race Detection (`sequitur-ziptrack`)
+
+Build `sequitur-ziptrack` in release mode (requires LLVM/Clang development headers):
+
+```bash
+cargo build --release -p sequitur-ziptrack
+```
+
+Compile and link a multi-threaded C/C++ libFuzzer target (e.g., Meta's `facebook/zstd` `tests/fuzz/stream_round_trip.c` with `-DZSTD_MULTITHREAD`) and run race detection between executions using the persistent rule-keyed KV store:
+
+```bash
+./target/release/sequitur-ziptrack build-fuzzer \
+  -o my_mt_fuzzer -O2 my_mt_target.c
+
+ZIPTRACK_TRACE_LOG=mt.zqtr ZIPTRACK_STATS_OUT=mt.stats \
+  ./my_mt_fuzzer -runs=100 corpus_dir/
+
+# Compare compressed ZipTrack (cached rule KV store vs. cold) against uncompressed FastTrack
+./target/release/sequitur-ziptrack eval-log mt.zqtr
+```
+
+Runtime environment variables:
+- `ZIPTRACK_HB`: `1` (default) or `0` to toggle in-between-execution Happens-Before race detection
+- `ZIPTRACK_LOCKSET`: `1` or `0` (default) to also run LockSet violation detection
+- `ZIPTRACK_INCREMENTAL`: `1` or `0` (default) to push events directly into Sequitur vs. per-execution slice ingestion
+- `ZIPTRACK_ADDR_SHIFT`: bit right-shift for address granularity (`0` = exact byte address by default; `3` = 8-byte word granularity)
+- `ZIPTRACK_MAX_EVENTS`: optional per-execution event cap (`0` = unlimited)
+- `ZIPTRACK_TRACE_LOG`: optional `.zqtr` binary trace log output path
+- `ZIPTRACK_STATS_OUT`: optional summary stats file path
+
+Real-world OSS-Fuzz gate test (`facebook/zstd` `stream_round_trip.c` with `-DZSTD_MULTITHREAD`, exercising `pool.c` + `zstdmt_compress.c`):
+
+```bash
+ZSTD_SRC_DIR=/path/to/zstd \
+  cargo test --release -p sequitur-ziptrack --test e2e_race_detection test_oss_fuzz_zstd_mt -- --ignored --nocapture
+```
+
 ### Benchmarks
 
 #### Deterministic Benchmarks in CI ([Gungraun](https://github.com/gungraun/gungraun))
 
-CI runs [`benches/gungraun_benchmarks.rs`](benches/gungraun_benchmarks.rs) via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml) using Valgrind/Callgrind instruction counts and cache simulation (immune to noisy neighbors on shared runners). On pushes to `main`/`master` it updates the cached baseline; on PRs it compares against that baseline and publishes the diff in the job summary.
+CI runs [`benches/gungraun_benchmarks.rs`](benches/gungraun_benchmarks.rs) via [`.github/workflows/benchmarks.yml`](.github/workflows/benchmarks.yml) using Valgrind/Callgrind instruction counts and cache simulation (immune to noisy neighbors on shared runners), including the `mt_trace_zstd_profile` group calibrated from real `zstd` multi-threaded trace logs. On pushes to `main`/`master` it updates the cached baseline; on PRs it compares against that baseline and publishes the diff in the job summary.
 
 To run Gungraun benchmarks locally (requires Linux + Valgrind + matching `gungraun-runner`):
 
@@ -107,6 +149,10 @@ cargo bench --bench gungraun_benchmarks
 ```bash
 # Core sequitur-rs wall-clock benchmarks
 cargo bench --bench compression
+
+# Multi-threaded u64 trace compression & RuleKey DAG inspection benchmarks
+# (calibrated from real facebook/zstd MT OSS-Fuzz logs; zero external setup needed)
+cargo bench --bench mt_trace_benchmarks
 
 # Trace compression benchmarks (synthetic or real logged .sqtr trace)
 cargo bench -p sequitur-trace
@@ -132,6 +178,7 @@ The core `Grammar` engine is optimized for both general throughput and high cach
 - Larsson, N.J. and Moffat, A. (2000) "Off-line dictionary-based compression" (Re-Pair)
 - Afroozeh, A. and Boncz, P. (2023) "The FastLanes Compression Layout: Decoding >100 Billion Integers per Second with Scalar Code" (PVLDB 16(9))
 - Gates, N. (2024) ["Life in the FastLanes"](https://spiraldb.com/blog/life-in-the-fastlanes) (SpiralDB Engineering Blog)
+- Kini, D., Mathur, U., and Viswanathan, M. (2018) "Data Race Detection on Compressed Traces" (ESEC/FSE '18, ZipTrack)
 
 ## Contributing
 

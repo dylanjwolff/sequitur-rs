@@ -305,6 +305,151 @@ impl ReplayCursor {
     };
 }
 
+/// Generational identifier for an active shared grammar rule.
+///
+/// A `RuleKey` combines a rule's dense slot `id` with a monotonic per-slot
+/// `generation`. Because Sequitur preserves a shared rule's expanded terminal
+/// sequence for its entire active lifetime (internal rule refactoring changes
+/// only how the body is encoded, never the string it expands to), a live
+/// `RuleKey` uniquely and immutably identifies its expanded substring. If a
+/// rule is retired and its slot `id` is later reused, its `generation`
+/// increases so caches keyed on `RuleKey` never observe stale collisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RuleKey {
+    id: u32,
+    generation: u32,
+}
+
+impl RuleKey {
+    #[inline(always)]
+    pub(crate) const fn new(id: u32, generation: u32) -> Self {
+        Self { id, generation }
+    }
+
+    /// Returns the dense rule slot ID.
+    #[inline(always)]
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+
+    /// Returns the monotonic generation for this rule slot.
+    #[inline(always)]
+    pub const fn generation(self) -> u32 {
+        self.generation
+    }
+
+    /// Packs `(generation, id)` into a single `u64`.
+    #[inline(always)]
+    pub const fn as_u64(self) -> u64 {
+        ((self.generation as u64) << 32) | (self.id as u64)
+    }
+}
+
+/// A symbol reference in a grammar rule body or document sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymbolRef {
+    /// Interned terminal symbol ID (resolve to `&T` via `terminal(id)`).
+    Terminal(u32),
+    /// Reference to an active shared grammar rule.
+    Rule(RuleKey),
+}
+
+/// Zero-allocation iterator over the top-level [`SymbolRef`] sequence of a
+/// grammar rule body or document (including any uncommitted speculative replay
+/// prefix for that document).
+#[derive(Clone)]
+pub struct ChainSymbolsIter<'a> {
+    nodes: &'a [Node],
+    rules: &'a [RuleMeta],
+    rule_generations: &'a [u32],
+    cur: u32,
+    tail: u32,
+    pending_node: u32,
+    pending_tail: u32,
+    pending_rem: u32,
+}
+
+impl<'a> ChainSymbolsIter<'a> {
+    #[inline]
+    fn from_committed(
+        nodes: &'a [Node],
+        rules: &'a [RuleMeta],
+        rule_generations: &'a [u32],
+        head: u32,
+        tail: u32,
+    ) -> Self {
+        Self {
+            nodes,
+            rules,
+            rule_generations,
+            cur: nodes[head as usize].next,
+            tail,
+            pending_node: NONE,
+            pending_tail: NONE,
+            pending_rem: 0,
+        }
+    }
+
+    #[inline]
+    fn with_pending(mut self, cursor: ReplayCursor) -> Self {
+        if cursor.offset != 0 && cursor.tail == self.tail {
+            let meta = self.rules[cursor.rule_id as usize];
+            self.pending_node = self.nodes[meta.head as usize].next;
+            self.pending_tail = meta.tail;
+            self.pending_rem = cursor.offset;
+        }
+        self
+    }
+
+    #[inline(always)]
+    fn sym_to_ref(&self, sym: u32) -> SymbolRef {
+        if sym < RULE_REF_BIT {
+            SymbolRef::Terminal(sym)
+        } else {
+            let rid = rule_id_of(sym);
+            SymbolRef::Rule(RuleKey::new(rid, self.rule_generations[rid as usize]))
+        }
+    }
+
+    #[inline(always)]
+    fn sym_term_len(&self, sym: u32) -> u32 {
+        if sym < RULE_REF_BIT {
+            1
+        } else {
+            self.rules[rule_id_of(sym) as usize].term_len
+        }
+    }
+}
+
+impl Iterator for ChainSymbolsIter<'_> {
+    type Item = SymbolRef;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur != self.tail {
+            let node = self.nodes[self.cur as usize];
+            self.cur = node.next;
+            return Some(self.sym_to_ref(node.sym));
+        }
+
+        while self.pending_rem > 0 && self.pending_node != self.pending_tail {
+            let node = self.nodes[self.pending_node as usize];
+            let sym = node.sym;
+            let slen = self.sym_term_len(sym);
+            if self.pending_rem >= slen {
+                self.pending_rem -= slen;
+                self.pending_node = node.next;
+                return Some(self.sym_to_ref(sym));
+            }
+            // Descend into partially matched child rule.
+            let child = self.rules[rule_id_of(sym) as usize];
+            self.pending_node = self.nodes[child.head as usize].next;
+            self.pending_tail = child.tail;
+        }
+        None
+    }
+}
+
 /// Lightweight read-only view of the active rules in a [`Sequitur`](crate::Sequitur)
 /// or [`SequiturDocuments`](crate::SequiturDocuments) grammar.
 #[derive(Debug, Clone, Copy)]
@@ -365,6 +510,10 @@ pub(crate) struct Grammar<T> {
 
     /// Dense rule metadata table indexed directly by `rule_id`.
     pub rules: Vec<RuleMeta>,
+
+    /// Monotonic per-slot generation counter indexed by `rule_id` (kept out of
+    /// `RuleMeta` so the hot 16-byte metadata struct stays compact).
+    pub rule_generations: Vec<u32>,
 
     /// Number of currently active rules in `rules`.
     pub active_rules: usize,
@@ -432,6 +581,7 @@ impl<T> Grammar<T> {
             nodes: Vec::new(),
             free_nodes: Vec::new(),
             rules: Vec::new(),
+            rule_generations: Vec::new(),
             active_rules: 0,
             digram_index: DigramTable::new(),
             terminals: Vec::new(),
@@ -456,6 +606,82 @@ impl<T> Grammar<T> {
     #[inline]
     pub fn rules_view(&self) -> RulesView<'_> {
         RulesView::new(&self.rules, self.active_rules)
+    }
+
+    /// Returns the live [`RuleKey`] for `rule_id`, if active.
+    #[inline]
+    pub fn rule_key(&self, rule_id: u32) -> Option<RuleKey> {
+        let meta = self.rules.get(rule_id as usize)?;
+        meta.is_active()
+            .then(|| RuleKey::new(rule_id, self.rule_generations[rule_id as usize]))
+    }
+
+    /// Returns `true` if `key` refers to a currently active rule of the same generation.
+    #[inline]
+    pub fn is_rule_live(&self, key: RuleKey) -> bool {
+        self.rules.get(key.id as usize).is_some_and(|m| {
+            m.is_active() && self.rule_generations[key.id as usize] == key.generation
+        })
+    }
+
+    /// Returns the expanded terminal length of a live rule.
+    #[inline]
+    pub fn rule_term_len(&self, key: RuleKey) -> Option<u32> {
+        self.is_rule_live(key)
+            .then(|| self.rules[key.id as usize].term_len)
+    }
+
+    /// Returns the reference count of a live rule.
+    #[inline]
+    pub fn rule_ref_count(&self, key: RuleKey) -> Option<u32> {
+        self.is_rule_live(key)
+            .then(|| self.rules[key.id as usize].count)
+    }
+
+    /// Iterates the symbols in a live rule's body.
+    #[inline]
+    pub fn rule_symbols(&self, key: RuleKey) -> Option<ChainSymbolsIter<'_>> {
+        if !self.is_rule_live(key) {
+            return None;
+        }
+        let meta = self.rules[key.id as usize];
+        Some(ChainSymbolsIter::from_committed(
+            &self.nodes,
+            &self.rules,
+            &self.rule_generations,
+            meta.head,
+            meta.tail,
+        ))
+    }
+
+    /// Iterates the symbols in a chain `(head, tail)`, including any uncommitted
+    /// speculative replay prefix ending at `tail`.
+    #[inline]
+    pub fn chain_symbols(&self, head: u32, tail: u32) -> ChainSymbolsIter<'_> {
+        ChainSymbolsIter::from_committed(
+            &self.nodes,
+            &self.rules,
+            &self.rule_generations,
+            head,
+            tail,
+        )
+        .with_pending(self.cursor)
+    }
+
+    /// Iterates [`RuleKey`]s of all currently active rules, optionally skipping `skip_id`.
+    pub fn active_rule_keys(&self, skip_id: Option<u32>) -> impl Iterator<Item = RuleKey> + '_ {
+        self.rules
+            .iter()
+            .zip(self.rule_generations.iter())
+            .enumerate()
+            .filter_map(move |(id, (meta, &generation))| {
+                let id_u32 = id as u32;
+                if meta.is_active() && skip_id != Some(id_u32) {
+                    Some(RuleKey::new(id_u32, generation))
+                } else {
+                    None
+                }
+            })
     }
 
     /// Returns the number of terminal symbols represented by `sym`.
@@ -608,9 +834,11 @@ impl<T> Grammar<T> {
         let idx = rule_id as usize;
         if idx >= self.rules.len() {
             self.rules.resize(idx + 1, RuleMeta::EMPTY);
+            self.rule_generations.resize(idx + 1, 0);
             self.rule_cache.resize(idx + 1, RuleCacheEntry::EMPTY);
             self.rule_preds.resize(idx + 1, RulePred::EMPTY);
         }
+        self.rule_generations[idx] = self.rule_generations[idx].wrapping_add(1);
         self.rules[idx] = RuleMeta {
             head,
             tail,

@@ -1,0 +1,21 @@
+[package]
+name = "sequitur-ziptrack"
+version = "0.1.0"
+edition = "2021"
+description = "ZipTrack-style data race detection over Sequitur grammar-compressed multi-threaded traces with cross-execution rule memoization"
+
+[lib]
+name = "sequitur_ziptrack"
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "sequitur-ziptrack"
+path = "src/main.rs"
+
+[dependencies]
+sequitur-rs = { path = ".." }
+ahash = "0.8"
+
+[dev-dependencies]
+proptest = "1.0"
+tempfile = "3.0"

@@ -570,4 +570,136 @@ mod unit_tests {
             vec![40, 50, 30, 40, 50]
         );
     }
+
+    fn expand_doc_via_dag<T: Copy + Eq + std::hash::Hash>(
+        docs: &SequiturDocuments<T, u64>,
+        doc_id: u64,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut stack: Vec<crate::SymbolRef> = docs.document_symbols(&doc_id).unwrap().collect();
+        stack.reverse();
+        while let Some(sym) = stack.pop() {
+            match sym {
+                crate::SymbolRef::Terminal(tid) => out.push(*docs.terminal(tid).unwrap()),
+                crate::SymbolRef::Rule(rk) => {
+                    assert!(docs.is_rule_live(rk));
+                    let body: Vec<_> = docs.rule_symbols(rk).unwrap().collect();
+                    for s in body.into_iter().rev() {
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn expand_rule_via_dag<T: Copy + Eq + std::hash::Hash>(
+        docs: &SequiturDocuments<T, u64>,
+        key: crate::RuleKey,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut stack: Vec<crate::SymbolRef> = docs.rule_symbols(key).unwrap().collect();
+        stack.reverse();
+        while let Some(sym) = stack.pop() {
+            match sym {
+                crate::SymbolRef::Terminal(tid) => out.push(*docs.terminal(tid).unwrap()),
+                crate::SymbolRef::Rule(rk) => {
+                    let body: Vec<_> = docs.rule_symbols(rk).unwrap().collect();
+                    for s in body.into_iter().rev() {
+                        stack.push(s);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_rule_key_immutability_and_mid_replay_dag_inspection() {
+        let mut docs = SequiturDocuments::<u32, u64>::new();
+        let mut snapshots: std::collections::HashMap<crate::RuleKey, Vec<u32>> =
+            std::collections::HashMap::new();
+
+        // Insert several overlapping/mutating documents to trigger rule creation,
+        // internal rule refactoring, and rule retirement + ID slot reuse.
+        let inputs: Vec<Vec<u32>> = vec![
+            vec![1, 2, 3, 4, 1, 2, 3, 4, 5, 6, 7, 8, 5, 6, 7, 8],
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8],
+            vec![1, 2, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
+            vec![5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4],
+        ];
+
+        for (id, seq) in inputs.iter().enumerate() {
+            // Stream element-by-element WITHOUT flushing midway to verify
+            // `document_symbols` handles active speculative replay cursors.
+            for (k, &v) in seq.iter().enumerate() {
+                docs.push_to_document(id as u64, v);
+                if k % 5 == 0 {
+                    assert_eq!(expand_doc_via_dag(&docs, id as u64), seq[..=k]);
+                }
+            }
+            docs.flush();
+            assert_eq!(expand_doc_via_dag(&docs, id as u64), *seq);
+
+            // Check every previously recorded RuleKey: either still live with the
+            // EXACT same terminal expansion, or retired (is_rule_live == false).
+            for (&rk, expected) in &snapshots {
+                if docs.is_rule_live(rk) {
+                    assert_eq!(expand_rule_via_dag(&docs, rk), *expected);
+                    assert_eq!(docs.rule_term_len(rk), Some(expected.len() as u32));
+                } else {
+                    assert!(docs.rule_symbols(rk).is_none());
+                    assert!(docs.rule_term_len(rk).is_none());
+                }
+            }
+
+            // Snapshot any newly created rules.
+            for rk in docs.active_rule_keys() {
+                snapshots
+                    .entry(rk)
+                    .or_insert_with(|| expand_rule_via_dag(&docs, rk));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(40))]
+
+        #[test]
+        fn prop_rule_key_expansion_invariant_across_documents(
+            doc_seqs in prop::collection::vec(
+                prop::collection::vec(0u8..6u8, 0..80),
+                1..12,
+            )
+        ) {
+            let mut docs = SequiturDocuments::<u8, u64>::new();
+            let mut snapshots: std::collections::HashMap<crate::RuleKey, Vec<u8>> =
+                std::collections::HashMap::new();
+
+            for (i, seq) in doc_seqs.iter().enumerate() {
+                docs.extend_document_from_slice(i as u64, seq);
+
+                // Every document inserted so far reconstructs identically via DAG API.
+                for (j, prev) in doc_seqs[..=i].iter().enumerate() {
+                    prop_assert_eq!(&expand_doc_via_dag(&docs, j as u64), prev);
+                }
+
+                // Every live RuleKey retains its exact terminal expansion.
+                for (&rk, expected) in &snapshots {
+                    if docs.is_rule_live(rk) {
+                        prop_assert_eq!(&expand_rule_via_dag(&docs, rk), expected);
+                        prop_assert_eq!(docs.rule_term_len(rk), Some(expected.len() as u32));
+                    } else {
+                        prop_assert!(docs.rule_symbols(rk).is_none());
+                    }
+                }
+
+                for rk in docs.active_rule_keys() {
+                    snapshots
+                        .entry(rk)
+                        .or_insert_with(|| expand_rule_via_dag(&docs, rk));
+                }
+            }
+        }
+    }
 }

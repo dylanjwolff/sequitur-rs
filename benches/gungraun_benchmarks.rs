@@ -8,8 +8,11 @@
 //! cargo bench --bench gungraun_benchmarks
 //! ```
 
+use ahash::AHashMap;
 use gungraun::prelude::*;
-use sequitur_rs::{Repair, RepairDocuments, Sequitur, SequiturDocuments, SequiturRle};
+use sequitur_rs::{
+    Repair, RepairDocuments, RuleKey, Sequitur, SequiturDocuments, SequiturRle, SymbolRef,
+};
 use std::hint::black_box;
 
 // =============================================================================
@@ -339,10 +342,199 @@ library_benchmark_group!(
     ]
 );
 
+// =============================================================================
+// Group 6: Multi-threaded u64 memory/sync traces (calibrated from zstd MT OSS-Fuzz)
+// =============================================================================
+
+fn generate_mt_zstd_traces(num_execs: usize, events_per_exec: usize) -> Vec<Vec<u64>> {
+    let pack = |op: u64, tid: u16, target: u32| -> u64 {
+        (op << 48) | ((tid as u64) << 32) | (target as u64)
+    };
+    let next_rng = |state: &mut u64| -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    };
+    let make_motif = |tid: u16, base_var: u32, len: usize| -> Vec<u64> {
+        (0..len)
+            .map(|i| {
+                let op = if i % 3 == 2 { 1 } else { 0 };
+                pack(op, tid, base_var + ((i * 7) % 24) as u32)
+            })
+            .collect()
+    };
+
+    let m0 = [make_motif(0, 100, 32), make_motif(0, 140, 24)];
+    let m1 = [make_motif(1, 200, 40), make_motif(1, 260, 32)];
+    let m2 = [make_motif(2, 400, 40), make_motif(2, 460, 32)];
+
+    let mut out = Vec::with_capacity(num_execs);
+    for exec_id in 0..num_execs {
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ ((exec_id as u64).wrapping_mul(0x517C_C1B7));
+        let mut trace = Vec::with_capacity(events_per_exec);
+        let slab = if next_rng(&mut rng) % 10 < 7 {
+            (next_rng(&mut rng) % 4) as u32
+        } else {
+            4 + (exec_id as u32 % 16)
+        };
+        let lock_base = slab * 8;
+        let var_base = 10_000 + slab * 2048;
+
+        for v in 0..8u32 {
+            trace.push(pack(1, 0, var_base + v));
+        }
+        trace.push(pack(4, 0, 1));
+        trace.push(pack(4, 0, 2));
+
+        let mut tid: u16 = 0;
+        let mut burst: usize = 0;
+        let mut cur_var: u32 = 0;
+        while trace.len() + 6 < events_per_exec {
+            if burst == 0 {
+                let lk = lock_base + (next_rng(&mut rng) % 3) as u32;
+                trace.push(pack(2, tid, lk));
+                trace.push(pack(0, tid, var_base));
+                trace.push(pack(1, tid, var_base + 1));
+                trace.push(pack(3, tid, lk));
+                tid = (tid + 1 + (next_rng(&mut rng) % 2) as u16) % 3;
+                burst = 250 + (next_rng(&mut rng) as usize % 500);
+            }
+            if next_rng(&mut rng) % 100 < 70 {
+                let motif = match tid {
+                    0 => &m0[(next_rng(&mut rng) as usize) % m0.len()],
+                    1 => &m1[(next_rng(&mut rng) as usize) % m1.len()],
+                    _ => &m2[(next_rng(&mut rng) as usize) % m2.len()],
+                };
+                let take = motif
+                    .len()
+                    .min(burst)
+                    .min(events_per_exec - 6 - trace.len());
+                trace.extend_from_slice(&motif[..take]);
+                burst -= take;
+            } else {
+                let scan = (12 + (next_rng(&mut rng) as usize % 20))
+                    .min(burst)
+                    .min(events_per_exec - 6 - trace.len());
+                for k in 0..scan {
+                    let op = if k % 3 == 2 { 1 } else { 0 };
+                    trace.push(pack(op, tid, var_base + 64 + ((cur_var + k as u32) % 1024)));
+                }
+                cur_var = cur_var.wrapping_add(scan as u32);
+                burst -= scan;
+            }
+        }
+        trace.push(pack(5, 0, 1));
+        trace.push(pack(5, 0, 2));
+        trace.push(pack(0, 0, var_base));
+        out.push(trace);
+    }
+    out
+}
+
+fn setup_mt_zstd_docs(
+    num_execs: usize,
+    events_per_exec: usize,
+) -> (SequiturDocuments<u64, u64>, usize) {
+    let traces = generate_mt_zstd_traces(num_execs, events_per_exec);
+    let mut docs = SequiturDocuments::new();
+    for (id, t) in traces.iter().enumerate() {
+        docs.extend_document_from_slice(id as u64, t);
+    }
+    (docs, num_execs)
+}
+
+#[library_benchmark]
+#[bench::mt30x1k(args = (30, 1_000), setup = generate_mt_zstd_traces)]
+fn bench_mt_trace_zstd_online_compress(traces: Vec<Vec<u64>>) -> SequiturDocuments<u64, u64> {
+    let mut docs = SequiturDocuments::new();
+    for (id, t) in black_box(&traces).iter().enumerate() {
+        docs.extend_document_from_slice(id as u64, t);
+    }
+    black_box(docs)
+}
+
+#[library_benchmark]
+#[bench::mt30x1k(args = (30, 1_000), setup = setup_mt_zstd_docs)]
+fn bench_mt_trace_zstd_dag_rule_kv_walk(
+    (docs, num_execs): (SequiturDocuments<u64, u64>, usize),
+) -> (u64, usize) {
+    let mut kv: AHashMap<RuleKey, u64> = AHashMap::default();
+    let mut stack: Vec<(RuleKey, bool)> = Vec::new();
+    let mut total = 0u64;
+    let mut hits = 0usize;
+
+    for doc_id in 0..num_execs as u64 {
+        let top: Vec<SymbolRef> = black_box(&docs)
+            .document_symbols(&doc_id)
+            .unwrap()
+            .collect();
+        for &sym in &top {
+            if let SymbolRef::Rule(rk) = sym {
+                if !kv.contains_key(&rk) {
+                    stack.push((rk, false));
+                }
+            }
+        }
+        while let Some((rk, ready)) = stack.pop() {
+            if kv.contains_key(&rk) {
+                continue;
+            }
+            if !ready {
+                stack.push((rk, true));
+                for sym in docs.rule_symbols(rk).unwrap() {
+                    if let SymbolRef::Rule(child) = sym {
+                        if !kv.contains_key(&child) {
+                            stack.push((child, false));
+                        }
+                    }
+                }
+            } else {
+                let mut acc = 0u64;
+                for sym in docs.rule_symbols(rk).unwrap() {
+                    match sym {
+                        SymbolRef::Terminal(tid) => {
+                            acc = acc.wrapping_add(*docs.terminal(tid).unwrap());
+                        }
+                        SymbolRef::Rule(child) => {
+                            acc = acc.wrapping_add(kv[&child]);
+                            hits += 1;
+                        }
+                    }
+                }
+                kv.insert(rk, acc);
+            }
+        }
+        for sym in top {
+            match sym {
+                SymbolRef::Terminal(tid) => {
+                    total = total.wrapping_add(*docs.terminal(tid).unwrap());
+                }
+                SymbolRef::Rule(rk) => {
+                    total = total.wrapping_add(kv[&rk]);
+                    hits += 1;
+                }
+            }
+        }
+    }
+    black_box((total, hits))
+}
+
+library_benchmark_group!(
+    name = mt_trace_zstd_profile,
+    benchmarks = [
+        bench_mt_trace_zstd_online_compress,
+        bench_mt_trace_zstd_dag_rule_kv_walk,
+    ]
+);
+
 main!(
     library_benchmark_groups = sequitur_compress,
     sequitur_decompress,
     rle_sequitur,
     repair_offline,
-    fuzz_traces
+    fuzz_traces,
+    mt_trace_zstd_profile
 );
